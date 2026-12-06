@@ -1,0 +1,118 @@
+# llama-swap: two Intel Arc Pro B70 behind one endpoint (December 2026)
+#
+# - router "matrix": any two models at once, one per card
+# - every model exists twice ("twins" X.1 / X.2); a spillover selector X sends the
+#   next request to the second twin while the first is busy, so the same model can
+#   run on both cards
+# - globalConcurrencyLimit 2: a third concurrent request gets HTTP 429 immediately
+#
+# Which card a server lands on is NOT decided by llama-swap. Our `cmd` starts a
+# wrapper (scripts/b70-wake-and-pick.sh) that wakes a sleeping card, picks a
+# free one, creates its /dev/dri nodes inside the container and then execs
+# llama-server, so SYCL0 is always the chosen card. Without power saving and with
+# fixed device order you can instead start each twin with its own --device.
+#
+# Tested with llama-swap v259 and v279 and llama.cpp b12809 (SYCL). Note: stock
+# llama-swap may evict a model that is still computing when an idle one could be
+# evicted instead; our fix is in patches/llama-swap/.
+# Only two models are shown; llama-swap-two-cards-full.yaml has all 13.
+
+healthCheckTimeout: 900          # waking a card plus loading 25 GB can take a while
+logLevel: info
+startPort: 9999
+globalConcurrencyLimit: 2
+
+macros:
+  b70-server: >
+    /opt/b70/b70-wake-and-pick.sh /app/llama-server
+    --device SYCL0 --gpu-layers all --split-mode none --main-gpu 0 -fit off
+    --override-tensor token_embd.weight=SYCL0
+    --no-host --parallel 1 --cache-ram 0 --no-context-shift
+    --batch-size 4096 --ubatch-size 1024
+    --flash-attn on --jinja
+    --host 127.0.0.1 --port ${PORT}
+  # -fit off              sizes are tuned by hand; keep >= 1.5 GiB of 32 GB free
+  # --override-tensor     keep the token embedding on the card too
+  # --no-host             no host-side copies of weights
+  # --no-context-shift    fail loudly at the context limit instead of dropping text
+
+models:
+
+  # --- Qwen3.8 27B dense with its built-in MTP head, 128K, KV f16 -----------
+  # Upstream b12809: decode 58 short / 49 after 9.5K / 35 at 86K, prefill ~1,160.
+  # f16 instead of q8_0 here because of a quality drop we could not rule out.
+  "qwen38.1":
+    cmd: >
+      ${b70-server}
+      -m /models/Qwen3.8-27B-UD-Q5_K_M.gguf
+      --alias qwen38
+      --ctx-size 131072
+      --cache-type-k f16 --cache-type-v f16
+      --spec-type draft-mtp --spec-draft-n-max 3
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+  "qwen38.2":
+    cmd: >
+      ${b70-server}
+      -m /models/Qwen3.8-27B-UD-Q5_K_M.gguf
+      --alias qwen38
+      --ctx-size 131072
+      --cache-type-k f16 --cache-type-v f16
+      --spec-type draft-mtp --spec-draft-n-max 3
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+
+  # --- Gemma 4 31B (Unsloth QAT UD-Q4_K_XL) with Unsloth's MTP head, 192K ---
+  # KV q8_0: since llama.cpp b12140 faster than f16 at long context (+37 % at 88K).
+  # MTP 2.3x. Buffer sum ~30.1 GB.
+  "gemma4-31b.1":
+    cmd: >
+      ${b70-server}
+      -m /models/gemma-4-31B-it-qat-UD-Q4_K_XL.gguf
+      --alias gemma4-31b
+      --ctx-size 196608
+      --cache-type-k q8_0 --cache-type-v q8_0
+      --spec-type draft-mtp --spec-draft-n-max 3
+      --spec-draft-model /models/mtp-gemma-4-31B-it.gguf
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+  "gemma4-31b.2":
+    cmd: >
+      ${b70-server}
+      -m /models/gemma-4-31B-it-qat-UD-Q4_K_XL.gguf
+      --alias gemma4-31b
+      --ctx-size 196608
+      --cache-type-k q8_0 --cache-type-v q8_0
+      --spec-type draft-mtp --spec-draft-n-max 3
+      --spec-draft-model /models/mtp-gemma-4-31B-it.gguf
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+
+selectors:
+  # A selector may not share its name with a model or alias, hence the twins.
+  # Selectors do not apply to /upstream/<model>; use the twin names there.
+  "qwen38":
+    strategy: spillover
+    targets: ["qwen38.1", "qwen38.2"]
+    settings: { spillover: 1 }
+  "gemma4-31b":
+    strategy: spillover
+    targets: ["gemma4-31b.1", "gemma4-31b.2"]
+    settings: { spillover: 1 }
+
+routing:
+  router:
+    use: matrix
+    settings:
+      matrix:
+        sets:
+          card: "(qwen38.1 | qwen38.2 | gemma4-31b.1 | gemma4-31b.2)"
+          two: "+card & +card"

@@ -1,0 +1,16 @@
+[Unit]
+Description=Bring the B70 eGPUs up with full BAR after boot
+Wants=network-online.target
+After=network-online.target bolt.service systemd-udevd.service
+Before=b70-power-sleeper-primary.service b70-power-sleeper-secondary.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# one call per card; a card whose enclosure is off just reports "not in the PCI tree"
+ExecStart=-/usr/bin/env B70_CARD=primary /usr/local/sbin/b70-egpu-init.sh
+ExecStart=-/usr/bin/env B70_CARD=secondary /usr/local/sbin/b70-egpu-init.sh
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

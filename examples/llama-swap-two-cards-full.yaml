@@ -1,0 +1,434 @@
+# llama-swap configuration: two Intel Arc Pro B70 (32 GB each) behind one endpoint, all 13 models we run.
+# Production config as of December 2026, translated and cleaned (paths, host names and internal aliases removed).
+#
+# Layout
+#   * router "matrix": any two models at once, one per card ("gpu" set below)
+#   * every model exists twice (twins NAME.1 / NAME.2, unlisted); a spillover selector NAME sends the next request
+#     to the second twin while the first one is busy, so the same model can run on both cards
+#   * globalConcurrencyLimit 2: a third concurrent request gets HTTP 429 immediately
+#   * which card a server lands on is decided by scripts/b70-wake-and-pick.sh (wakes a sleeping card, picks a free
+#     one, creates its /dev/dri nodes), so --device SYCL0 is always the chosen card
+#   * llama-swap v279 with patches/llama-swap/busy-aware-eviction-v279.patch (stock llama-swap may evict a model
+#     that is still computing while an idle one could go)
+#   * llama.cpp b12809 (SYCL) with our patch set; glm47 and the inkling2 entries need patches/llama.cpp, the rest
+#     runs on upstream within 1-2 %
+#
+# Memory rule: keep at least 1.5 GiB of the 32 GB free. llama.cpp does not fail when a model does not fit; the
+# driver silently pages to system memory and decoding drops to ~1 % speed. -fit off because sizes are tuned by hand.
+# --temp 0 is only the server default for reproducible tests; clients send their own sampling settings.
+
+healthCheckTimeout: 900
+logLevel: info
+startPort: 9999
+globalConcurrencyLimit: 2
+
+macros:
+  "b70-server": >
+    /opt/b70/b70-wake-and-pick.sh /app/llama-server --batch-size 4096 --ubatch-size 1024 --device SYCL0
+    --gpu-layers all --split-mode none --main-gpu 0 -fit off --override-tensor token_embd.weight=SYCL0 --no-host
+    --parallel 1 --cache-ram 0 --no-context-shift --flash-attn on --cache-type-k f16 --cache-type-v f16
+    --host 127.0.0.1 --port ${PORT} --jinja --temp 0 --ctx-size 131072
+  "b70-server-inkling": >
+    /opt/b70/b70-wake-and-pick.sh env GGML_SYCL_MM_SMALL_F32=1 GGML_SYCL_INKLING_CHAINS=1 /app/llama-server
+    --batch-size 4096 --ubatch-size 1024 --device SYCL0 --gpu-layers all --split-mode none --main-gpu 0 -fit off
+    --override-tensor token_embd.weight=SYCL0 --no-host --parallel 1 --cache-ram 0 --no-context-shift
+    --flash-attn on --cache-type-k f16 --cache-type-v f16 --host 127.0.0.1 --port ${PORT} --jinja --temp 0
+    --ctx-size 131072
+  # GGML_SYCL_INKLING_CHAINS / GGML_SYCL_MM_SMALL_F32 exist only with patches/llama.cpp/inkling2-sycl.patch
+
+models:
+
+  # --- Qwen3.8 27B dense, Unsloth UD-Q5_K_M, built-in MTP head (n-max 3), 128K, KV f16
+  #     KV f16 instead of q8_0: q8_0 cost 3 of 38 answers in our recall test.
+  "qwen38.1":
+    name: "Qwen3.8 27B dense, Unsloth UD-Q5_K_M, built-in MTP head (n-max 3), 128K, KV f16"
+    cmd: >
+      ${b70-server} -m /models/Qwen3.8-27B-UD-Q5_K_M.gguf --alias qwen38 --cache-type-k f16 --cache-type-v f16
+      --ctx-size 131072 --spec-type draft-mtp --spec-draft-n-max 3
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+  "qwen38.2":
+    name: "Qwen3.8 27B dense, Unsloth UD-Q5_K_M, built-in MTP head (n-max 3), 128K, KV f16"
+    cmd: >
+      ${b70-server} -m /models/Qwen3.8-27B-UD-Q5_K_M.gguf --alias qwen38 --cache-type-k f16 --cache-type-v f16
+      --ctx-size 131072 --spec-type draft-mtp --spec-draft-n-max 3
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+
+  # --- Qwen3.8 27B dense, UD-Q5_K_M, no speculative decoding, 128K, KV f16 (comparison entry)
+  "qwen38-no-mtp.1":
+    name: "Qwen3.8 27B dense, UD-Q5_K_M, no speculative decoding, 128K, KV f16 (comparison entry)"
+    cmd: >
+      ${b70-server} -m /models/Qwen3.8-27B-UD-Q5_K_M.gguf --alias qwen38-no-mtp --cache-type-k f16
+      --cache-type-v f16 --ctx-size 131072
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+  "qwen38-no-mtp.2":
+    name: "Qwen3.8 27B dense, UD-Q5_K_M, no speculative decoding, 128K, KV f16 (comparison entry)"
+    cmd: >
+      ${b70-server} -m /models/Qwen3.8-27B-UD-Q5_K_M.gguf --alias qwen38-no-mtp --cache-type-k f16
+      --cache-type-v f16 --ctx-size 131072
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+
+  # --- Ornith 1.5 35B MoE, Q5_K_M, 256K, KV f16 (29.3 GB)
+  #     q8_0 KV measured 2 % slower for this model, so f16.
+  "ornith15.1":
+    name: "Ornith 1.5 35B MoE, Q5_K_M, 256K, KV f16 (29.3 GB)"
+    cmd: >
+      /opt/b70/b70-wake-and-pick.sh /app/llama-server --batch-size 4096 --ubatch-size 1024 --device SYCL0
+      --gpu-layers all --split-mode none --main-gpu 0 -fit off --override-tensor token_embd.weight=SYCL0 --no-host
+      --parallel 1 --cache-ram 0 --no-context-shift --flash-attn on --cache-type-k f16 --cache-type-v f16
+      --host 127.0.0.1 --port ${PORT} --jinja --temp 0 --ctx-size 262144 -m /models/Ornith-1.5-35B-Q5_K_M.gguf
+      --alias ornith15
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+  "ornith15.2":
+    name: "Ornith 1.5 35B MoE, Q5_K_M, 256K, KV f16 (29.3 GB)"
+    cmd: >
+      /opt/b70/b70-wake-and-pick.sh /app/llama-server --batch-size 4096 --ubatch-size 1024 --device SYCL0
+      --gpu-layers all --split-mode none --main-gpu 0 -fit off --override-tensor token_embd.weight=SYCL0 --no-host
+      --parallel 1 --cache-ram 0 --no-context-shift --flash-attn on --cache-type-k f16 --cache-type-v f16
+      --host 127.0.0.1 --port ${PORT} --jinja --temp 0 --ctx-size 262144 -m /models/Ornith-1.5-35B-Q5_K_M.gguf
+      --alias ornith15
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+
+  # --- Gemma 4 31B it, Unsloth QAT UD-Q4_K_XL with Unsloth's MTP head (n-max 3), 192K, KV q8_0
+  #     256K with the MTP head spilled into system memory; 192K fits.
+  "gemma4-31b.1":
+    name: "Gemma 4 31B it, Unsloth QAT UD-Q4_K_XL with Unsloth's MTP head (n-max 3), 192K, KV q8_0"
+    cmd: >
+      /opt/b70/b70-wake-and-pick.sh /app/llama-server --batch-size 4096 --ubatch-size 1024 --device SYCL0
+      --gpu-layers all --split-mode none --main-gpu 0 -fit off --override-tensor token_embd.weight=SYCL0 --no-host
+      --parallel 1 --cache-ram 0 --no-context-shift --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0
+      --host 127.0.0.1 --port ${PORT} --jinja --temp 0 --ctx-size 196608
+      -m /models/gemma-4-31B-it-qat-UD-Q4_K_XL-unsloth.gguf --alias gemma4-31b --spec-type draft-mtp
+      --spec-draft-n-max 3 --spec-draft-model /models/mtp-gemma-4-31B-it-unsloth.gguf
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+  "gemma4-31b.2":
+    name: "Gemma 4 31B it, Unsloth QAT UD-Q4_K_XL with Unsloth's MTP head (n-max 3), 192K, KV q8_0"
+    cmd: >
+      /opt/b70/b70-wake-and-pick.sh /app/llama-server --batch-size 4096 --ubatch-size 1024 --device SYCL0
+      --gpu-layers all --split-mode none --main-gpu 0 -fit off --override-tensor token_embd.weight=SYCL0 --no-host
+      --parallel 1 --cache-ram 0 --no-context-shift --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0
+      --host 127.0.0.1 --port ${PORT} --jinja --temp 0 --ctx-size 196608
+      -m /models/gemma-4-31B-it-qat-UD-Q4_K_XL-unsloth.gguf --alias gemma4-31b --spec-type draft-mtp
+      --spec-draft-n-max 3 --spec-draft-model /models/mtp-gemma-4-31B-it-unsloth.gguf
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+
+  # --- Muse Glimmer 30B, Unsloth UD-Q6_K_XL with DFlash drafter (n-max 3), 128K, KV q8_0, reasoning strength low
+  #     Q6 at 256K (YaRN) crashed on the first batch: the memory pool needs >= 1.5 GiB headroom.
+  "muse30.1":
+    name: "Muse Glimmer 30B, Unsloth UD-Q6_K_XL with DFlash drafter (n-max 3), 128K, KV q8_0, reasoning strength low"
+    cmd: >
+      /opt/b70/b70-wake-and-pick.sh /app/llama-server --batch-size 4096 --ubatch-size 1024 --device SYCL0
+      --gpu-layers all --split-mode none --main-gpu 0 -fit off --override-tensor token_embd.weight=SYCL0 --no-host
+      --parallel 1 --cache-ram 0 --no-context-shift --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0
+      --host 127.0.0.1 --port ${PORT} --jinja --temp 0 --ctx-size 131072
+      -m /models/Muse-Glimmer-30B-UD-Q6_K_XL-unsloth.gguf --alias muse30
+      --chat-template-kwargs '{"reasoning_strength":"low"}' --spec-type draft-dflash
+      --spec-draft-model /models/dflash-Muse-Glimmer-30B-unsloth.gguf
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+  "muse30.2":
+    name: "Muse Glimmer 30B, Unsloth UD-Q6_K_XL with DFlash drafter (n-max 3), 128K, KV q8_0, reasoning strength low"
+    cmd: >
+      /opt/b70/b70-wake-and-pick.sh /app/llama-server --batch-size 4096 --ubatch-size 1024 --device SYCL0
+      --gpu-layers all --split-mode none --main-gpu 0 -fit off --override-tensor token_embd.weight=SYCL0 --no-host
+      --parallel 1 --cache-ram 0 --no-context-shift --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0
+      --host 127.0.0.1 --port ${PORT} --jinja --temp 0 --ctx-size 131072
+      -m /models/Muse-Glimmer-30B-UD-Q6_K_XL-unsloth.gguf --alias muse30
+      --chat-template-kwargs '{"reasoning_strength":"low"}' --spec-type draft-dflash
+      --spec-draft-model /models/dflash-Muse-Glimmer-30B-unsloth.gguf
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+
+  # --- Mistral Small 3.2 24B Instruct 2506, Unsloth Q6_K, 128K, KV q8_0
+  "mistral32.1":
+    name: "Mistral Small 3.2 24B Instruct 2506, Unsloth Q6_K, 128K, KV q8_0"
+    cmd: >
+      ${b70-server} -m /models/Mistral-Small-3.2-24B-Instruct-2506-Q6_K-unsloth.gguf --alias mistral32
+      --cache-type-k q8_0 --cache-type-v q8_0 --ctx-size 131072
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+  "mistral32.2":
+    name: "Mistral Small 3.2 24B Instruct 2506, Unsloth Q6_K, 128K, KV q8_0"
+    cmd: >
+      ${b70-server} -m /models/Mistral-Small-3.2-24B-Instruct-2506-Q6_K-unsloth.gguf --alias mistral32
+      --cache-type-k q8_0 --cache-type-v q8_0 --ctx-size 131072
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+
+  # --- GLM-4.7 Flash 30B-A3B (MLA), Unsloth UD-Q5_K_XL, 128K, KV f16, ubatch 2048, MTP head n-max 1 + ngram-mod 16/16/64
+  #     Needs patches/llama.cpp/glm47-sycl.patch for the speed in our tables (upstream: 44 / 33 / 10 tokens/s).
+  # The Unsloth GGUF has no NextN tensors; the MTP head file is our own conversion of the original
+  # checkpoint's NextN layer and is not distributed here.
+  "glm47.1":
+    name: "GLM-4.7 Flash 30B-A3B (MLA), Unsloth UD-Q5_K_XL, 128K, KV f16, ubatch 2048, MTP head n-max 1 + ngram-mod 16/16/64"
+    cmd: >
+      ${b70-server} -m /models/GLM-4.7-Flash-UD-Q5_K_XL.gguf --alias glm47 --cache-type-k f16 --cache-type-v f16
+      --ubatch-size 2048 --ctx-size 131072 --spec-type ngram-mod,draft-mtp
+      --spec-draft-model /models/mtp-GLM-4.7-Flash-q8_0.gguf --spec-draft-n-max 1 --spec-ngram-mod-n-match 16
+      --spec-ngram-mod-n-min 16 --spec-ngram-mod-n-max 64
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+  "glm47.2":
+    name: "GLM-4.7 Flash 30B-A3B (MLA), Unsloth UD-Q5_K_XL, 128K, KV f16, ubatch 2048, MTP head n-max 1 + ngram-mod 16/16/64"
+    cmd: >
+      ${b70-server} -m /models/GLM-4.7-Flash-UD-Q5_K_XL.gguf --alias glm47 --cache-type-k f16 --cache-type-v f16
+      --ubatch-size 2048 --ctx-size 131072 --spec-type ngram-mod,draft-mtp
+      --spec-draft-model /models/mtp-GLM-4.7-Flash-q8_0.gguf --spec-draft-n-max 1 --spec-ngram-mod-n-match 16
+      --spec-ngram-mod-n-min 16 --spec-ngram-mod-n-max 64
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+
+  # --- Inkling 2 Mini 26.4B (3.4B active), Unsloth UD-Q8_K_XL, 128K, KV f16, ubatch 1024, DSpark draft head (n-max 2), 30.5 GB
+  #     Needs patches/llama.cpp (glm47 + inkling2): without them upstream SYCL runs the attention on the CPU.
+  "inkling2.1":
+    name: "Inkling 2 Mini 26.4B (3.4B active), Unsloth UD-Q8_K_XL, 128K, KV f16, ubatch 1024, DSpark draft head (n-max 2), 30.5 GB"
+    cmd: >
+      ${b70-server-inkling} -m /models/Inkling-2-Mini-UD-Q8_K_XL.gguf --alias inkling2 --cache-type-k f16
+      --cache-type-v f16 --ctx-size 131072 --ubatch-size 1024 --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0
+      --spec-draft-model /models/dspark-Inkling-2-Mini-Q8_0-unsloth.gguf -ngld 99 --spec-type draft-dspark
+      --spec-draft-n-max 2
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+  "inkling2.2":
+    name: "Inkling 2 Mini 26.4B (3.4B active), Unsloth UD-Q8_K_XL, 128K, KV f16, ubatch 1024, DSpark draft head (n-max 2), 30.5 GB"
+    cmd: >
+      ${b70-server-inkling} -m /models/Inkling-2-Mini-UD-Q8_K_XL.gguf --alias inkling2 --cache-type-k f16
+      --cache-type-v f16 --ctx-size 131072 --ubatch-size 1024 --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0
+      --spec-draft-model /models/dspark-Inkling-2-Mini-Q8_0-unsloth.gguf -ngld 99 --spec-type draft-dspark
+      --spec-draft-n-max 2
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+
+  # --- Inkling 2 Mini, Unsloth UD-Q4_K_XL, 128K, KV f16, ubatch 1024, DSpark (n-max 2), 25.5 GB
+  #     Compute buffer grows with context x ubatch: MiB ~= ubatch x (0.277 + 5.59e-6 x context).
+  "inkling2-q4.1":
+    name: "Inkling 2 Mini, Unsloth UD-Q4_K_XL, 128K, KV f16, ubatch 1024, DSpark (n-max 2), 25.5 GB"
+    cmd: >
+      ${b70-server-inkling} -m /models/Inkling-2-Mini-UD-Q4_K_XL.gguf --alias inkling2-q4 --cache-type-k f16
+      --cache-type-v f16 --ctx-size 131072 --ubatch-size 1024 --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0
+      --spec-draft-model /models/dspark-Inkling-2-Mini-Q8_0-unsloth.gguf -ngld 99 --spec-type draft-dspark
+      --spec-draft-n-max 2
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+  "inkling2-q4.2":
+    name: "Inkling 2 Mini, Unsloth UD-Q4_K_XL, 128K, KV f16, ubatch 1024, DSpark (n-max 2), 25.5 GB"
+    cmd: >
+      ${b70-server-inkling} -m /models/Inkling-2-Mini-UD-Q4_K_XL.gguf --alias inkling2-q4 --cache-type-k f16
+      --cache-type-v f16 --ctx-size 131072 --ubatch-size 1024 --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0
+      --spec-draft-model /models/dspark-Inkling-2-Mini-Q8_0-unsloth.gguf -ngld 99 --spec-type draft-dspark
+      --spec-draft-n-max 2
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+
+  # --- Inkling 2 Mini, UD-Q4_K_XL, 256K, KV f16, ubatch 1024, DSpark (n-max 2), ~30.9 GB computed
+  "inkling2-q4-256k.1":
+    name: "Inkling 2 Mini, UD-Q4_K_XL, 256K, KV f16, ubatch 1024, DSpark (n-max 2), ~30.9 GB computed"
+    cmd: >
+      ${b70-server-inkling} -m /models/Inkling-2-Mini-UD-Q4_K_XL.gguf --alias inkling2-q4-256k --cache-type-k f16
+      --cache-type-v f16 --ctx-size 262144 --ubatch-size 1024 --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0
+      --spec-draft-model /models/dspark-Inkling-2-Mini-Q8_0-unsloth.gguf -ngld 99 --spec-type draft-dspark
+      --spec-draft-n-max 2
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+  "inkling2-q4-256k.2":
+    name: "Inkling 2 Mini, UD-Q4_K_XL, 256K, KV f16, ubatch 1024, DSpark (n-max 2), ~30.9 GB computed"
+    cmd: >
+      ${b70-server-inkling} -m /models/Inkling-2-Mini-UD-Q4_K_XL.gguf --alias inkling2-q4-256k --cache-type-k f16
+      --cache-type-v f16 --ctx-size 262144 --ubatch-size 1024 --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0
+      --spec-draft-model /models/dspark-Inkling-2-Mini-Q8_0-unsloth.gguf -ngld 99 --spec-type draft-dspark
+      --spec-draft-n-max 2
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+
+  # --- Nemotron 3.5 Lightning 30B-A3B, Unsloth UD-Q5_K_XL, MTP (n-max 3), 128K, KV f16, 30.9 GB
+  "nemotron35.1":
+    name: "Nemotron 3.5 Lightning 30B-A3B, Unsloth UD-Q5_K_XL, MTP (n-max 3), 128K, KV f16, 30.9 GB"
+    cmd: >
+      ${b70-server} -m /models/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-UD-Q5_K_XL.gguf --alias nemotron35
+      --ctx-size 131072 --spec-type draft-mtp --spec-draft-n-max 3
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+  "nemotron35.2":
+    name: "Nemotron 3.5 Lightning 30B-A3B, Unsloth UD-Q5_K_XL, MTP (n-max 3), 128K, KV f16, 30.9 GB"
+    cmd: >
+      ${b70-server} -m /models/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-UD-Q5_K_XL.gguf --alias nemotron35
+      --ctx-size 131072 --spec-type draft-mtp --spec-draft-n-max 3
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+
+  # --- Nemotron 3.5 Lightning 30B-A3B, UD-Q5_K_XL, no speculative decoding, 128K, KV f16 (comparison entry)
+  "nemotron35-no-mtp.1":
+    name: "Nemotron 3.5 Lightning 30B-A3B, UD-Q5_K_XL, no speculative decoding, 128K, KV f16 (comparison entry)"
+    cmd: >
+      ${b70-server} -m /models/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-UD-Q5_K_XL.gguf --alias nemotron35-no-mtp
+      --ctx-size 131072
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+  "nemotron35-no-mtp.2":
+    name: "Nemotron 3.5 Lightning 30B-A3B, UD-Q5_K_XL, no speculative decoding, 128K, KV f16 (comparison entry)"
+    cmd: >
+      ${b70-server} -m /models/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-UD-Q5_K_XL.gguf --alias nemotron35-no-mtp
+      --ctx-size 131072
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+
+  # --- Nemotron 3.5 Lightning 30B-A3B, UD-Q5_K_XL, no speculative decoding, 256K, KV f16, 30.1 GB
+  #     Needle at 211,842 tokens found.
+  "nemotron35-256k.1":
+    name: "Nemotron 3.5 Lightning 30B-A3B, UD-Q5_K_XL, no speculative decoding, 256K, KV f16, 30.1 GB"
+    cmd: >
+      ${b70-server} -m /models/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-UD-Q5_K_XL.gguf --alias nemotron35-256k
+      --ctx-size 262144
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+  "nemotron35-256k.2":
+    name: "Nemotron 3.5 Lightning 30B-A3B, UD-Q5_K_XL, no speculative decoding, 256K, KV f16, 30.1 GB"
+    cmd: >
+      ${b70-server} -m /models/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-UD-Q5_K_XL.gguf --alias nemotron35-256k
+      --ctx-size 262144
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    unlisted: true
+
+selectors:
+  # A selector may not share its name with a model or alias, hence the twins.
+  # Selectors do not apply to /upstream/<model>; use the twin names there.
+  "qwen38":
+    name: "Qwen3.8 27B dense, Unsloth UD-Q5_K_M, built-in MTP head (n-max 3), 128K, KV f16"
+    strategy: spillover
+    targets: ["qwen38.1", "qwen38.2"]
+    settings: { spillover: 1 }
+  "qwen38-no-mtp":
+    name: "Qwen3.8 27B dense, UD-Q5_K_M, no speculative decoding, 128K, KV f16 (comparison entry)"
+    strategy: spillover
+    targets: ["qwen38-no-mtp.1", "qwen38-no-mtp.2"]
+    settings: { spillover: 1 }
+  "ornith15":
+    name: "Ornith 1.5 35B MoE, Q5_K_M, 256K, KV f16 (29.3 GB)"
+    strategy: spillover
+    targets: ["ornith15.1", "ornith15.2"]
+    settings: { spillover: 1 }
+  "gemma4-31b":
+    name: "Gemma 4 31B it, Unsloth QAT UD-Q4_K_XL with Unsloth's MTP head (n-max 3), 192K, KV q8_0"
+    strategy: spillover
+    targets: ["gemma4-31b.1", "gemma4-31b.2"]
+    settings: { spillover: 1 }
+  "muse30":
+    name: "Muse Glimmer 30B, Unsloth UD-Q6_K_XL with DFlash drafter (n-max 3), 128K, KV q8_0, reasoning strength low"
+    strategy: spillover
+    targets: ["muse30.1", "muse30.2"]
+    settings: { spillover: 1 }
+  "mistral32":
+    name: "Mistral Small 3.2 24B Instruct 2506, Unsloth Q6_K, 128K, KV q8_0"
+    strategy: spillover
+    targets: ["mistral32.1", "mistral32.2"]
+    settings: { spillover: 1 }
+  "glm47":
+    name: "GLM-4.7 Flash 30B-A3B (MLA), Unsloth UD-Q5_K_XL, 128K, KV f16, ubatch 2048, MTP head n-max 1 + ngram-mod 16/16/64"
+    strategy: spillover
+    targets: ["glm47.1", "glm47.2"]
+    settings: { spillover: 1 }
+  "inkling2":
+    name: "Inkling 2 Mini 26.4B (3.4B active), Unsloth UD-Q8_K_XL, 128K, KV f16, ubatch 1024, DSpark draft head (n-max 2), 30.5 GB"
+    strategy: spillover
+    targets: ["inkling2.1", "inkling2.2"]
+    settings: { spillover: 1 }
+  "inkling2-q4":
+    name: "Inkling 2 Mini, Unsloth UD-Q4_K_XL, 128K, KV f16, ubatch 1024, DSpark (n-max 2), 25.5 GB"
+    strategy: spillover
+    targets: ["inkling2-q4.1", "inkling2-q4.2"]
+    settings: { spillover: 1 }
+  "inkling2-q4-256k":
+    name: "Inkling 2 Mini, UD-Q4_K_XL, 256K, KV f16, ubatch 1024, DSpark (n-max 2), ~30.9 GB computed"
+    strategy: spillover
+    targets: ["inkling2-q4-256k.1", "inkling2-q4-256k.2"]
+    settings: { spillover: 1 }
+  "nemotron35":
+    name: "Nemotron 3.5 Lightning 30B-A3B, Unsloth UD-Q5_K_XL, MTP (n-max 3), 128K, KV f16, 30.9 GB"
+    strategy: spillover
+    targets: ["nemotron35.1", "nemotron35.2"]
+    settings: { spillover: 1 }
+  "nemotron35-no-mtp":
+    name: "Nemotron 3.5 Lightning 30B-A3B, UD-Q5_K_XL, no speculative decoding, 128K, KV f16 (comparison entry)"
+    strategy: spillover
+    targets: ["nemotron35-no-mtp.1", "nemotron35-no-mtp.2"]
+    settings: { spillover: 1 }
+  "nemotron35-256k":
+    name: "Nemotron 3.5 Lightning 30B-A3B, UD-Q5_K_XL, no speculative decoding, 256K, KV f16, 30.1 GB"
+    strategy: spillover
+    targets: ["nemotron35-256k.1", "nemotron35-256k.2"]
+    settings: { spillover: 1 }
+
+routing:
+  router:
+    use: matrix
+    settings:
+      matrix:
+        sets:
+          gpu: >-
+            (qwen38.1 | qwen38.2 | qwen38-no-mtp.1 | qwen38-no-mtp.2
+            | ornith15.1 | ornith15.2 | gemma4-31b.1 | gemma4-31b.2
+            | muse30.1 | muse30.2 | mistral32.1 | mistral32.2
+            | glm47.1 | glm47.2 | inkling2.1 | inkling2.2
+            | inkling2-q4.1 | inkling2-q4.2 | inkling2-q4-256k.1 | inkling2-q4-256k.2
+            | nemotron35.1 | nemotron35.2 | nemotron35-no-mtp.1 | nemotron35-no-mtp.2
+            | nemotron35-256k.1 | nemotron35-256k.2)
+          two: "+gpu & +gpu"

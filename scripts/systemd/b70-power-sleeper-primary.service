@@ -1,0 +1,13 @@
+[Unit]
+Description=B70 power saving (primary card): unload, remove from PCI, plug off; wake on request
+After=b70-egpu-boot.service docker.service
+
+[Service]
+# PLUG: address of the Tasmota plug that powers this card's enclosure (192.0.2.x is a placeholder)
+Environment=B70_CARD=primary RUN=/run/b70/primary PLUG=192.0.2.10 SWAP_URL=http://127.0.0.1:8080 IDLE_SOURCE=card 
+ExecStart=/usr/local/sbin/b70-power-sleeper.sh
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

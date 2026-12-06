@@ -1,0 +1,207 @@
+diff --git a/internal/router/matrix.go b/internal/router/matrix.go
+index 4134760..0c9dc59 100644
+--- a/internal/router/matrix.go
++++ b/internal/router/matrix.go
+@@ -97,6 +97,43 @@ func (p *matrixSwapper) EvictionFor(target string, running []string) []string {
+ 	return p.solve(target, running).Evict
+ }
+ 
++// busyEvictPenalty is added to the eviction cost of every running model that is serving a request,
++// so the solver prefers evicting idle models. Example: two GPUs, one model each; a new model should
++// take the GPU of the idle model instead of waiting for the busy one to finish.
++const busyEvictPenalty = 1000
++
++// EvictionForBusy implements scheduler.BusyAwareSwapper.
++func (p *matrixSwapper) EvictionForBusy(target string, running []string, inFlight map[string]int) []string {
++	var busy []string
++	for _, m := range running {
++		if inFlight[m] > 0 && m != target {
++			busy = append(busy, m)
++		}
++	}
++	// Always solve fresh here: the solve() cache is keyed on target and running only, not on busy state.
++	// The result is cached afterwards so OnSwapStart logs exactly this decision.
++	costs := p.solver.evictCosts
++	if len(busy) > 0 {
++		costs = make(map[string]int, len(p.solver.evictCosts)+len(busy))
++		for k, v := range p.solver.evictCosts {
++			costs[k] = v
++		}
++	}
++	for _, m := range busy {
++		c, ok := p.solver.evictCosts[m]
++		if !ok {
++			c = 1
++		}
++		costs[m] = c + busyEvictPenalty
++	}
++	result := p.solver.program.Solve(target, running, costs)
++	p.lastTarget = target
++	p.lastRunning = slices.Clone(running)
++	p.lastResult = result
++	p.lastValid = true
++	return result.Evict
++}
++
+ func (p *matrixSwapper) OnSwapStart(target string, running []string) {
+ 	result := p.solve(target, running)
+ 	switch {
+diff --git a/internal/router/matrix_busy_test.go b/internal/router/matrix_busy_test.go
+new file mode 100644
+index 0000000..e7420ef
+--- /dev/null
++++ b/internal/router/matrix_busy_test.go
+@@ -0,0 +1,59 @@
++package router
++
++import (
++	"slices"
++	"testing"
++
++	"github.com/mostlygeek/llama-swap/internal/config"
++)
++
++// With two slots (one model per GPU), a new model must evict the idle one of the two running
++// models, not the one serving a request, regardless of definition order.
++func newBusyTestSwapper(t *testing.T) *matrixSwapper {
++	s := newTestMatrixSolver(t, config.OrderedSets{
++		{Name: "gpu", DSL: "(a | b | c)"},
++		{Name: "two", DSL: "+gpu & +gpu"},
++	}, nil, "a", "b", "c")
++	return &matrixSwapper{solver: s}
++}
++
++func TestMatrixBusy_EvictsIdle(t *testing.T) {
++	p := newBusyTestSwapper(t)
++	running := []string{"a", "b"}
++	base := p.EvictionFor("c", running)
++	if len(base) != 1 {
++		t.Fatalf("unpatched EvictionFor=%v, want one model", base)
++	}
++	for _, busy := range []string{"a", "b"} {
++		got := p.EvictionForBusy("c", running, map[string]int{busy: 1})
++		if len(got) != 1 || got[0] == busy {
++			t.Errorf("busy=%s: evict=%v, want the idle model", busy, got)
++		}
++	}
++}
++
++func TestMatrixBusy_NoBusyMatchesPlain(t *testing.T) {
++	p := newBusyTestSwapper(t)
++	running := []string{"a", "b"}
++	_ = p.EvictionForBusy("c", running, map[string]int{"a": 1}) // fills the cache with a busy-adjusted result
++	got := p.EvictionForBusy("c", running, map[string]int{})
++	want := newBusyTestSwapper(t).EvictionFor("c", running)
++	if !slices.Equal(got, want) {
++		t.Errorf("no busy: evict=%v, want %v (stale cache?)", got, want)
++	}
++}
++
++func TestMatrixBusy_AllBusyStillEvictsOne(t *testing.T) {
++	p := newBusyTestSwapper(t)
++	got := p.EvictionForBusy("c", []string{"a", "b"}, map[string]int{"a": 1, "b": 2})
++	if len(got) != 1 {
++		t.Errorf("all busy: evict=%v, want exactly one (scheduler then waits for it to drain)", got)
++	}
++}
++
++func TestMatrixBusy_TargetRunning(t *testing.T) {
++	p := newBusyTestSwapper(t)
++	if got := p.EvictionForBusy("a", []string{"a", "b"}, map[string]int{"a": 1, "b": 1}); len(got) != 0 {
++		t.Errorf("target running: evict=%v, want none", got)
++	}
++}
+diff --git a/internal/router/scheduler/fifo.go b/internal/router/scheduler/fifo.go
+index ab8a5bd..0102a4f 100644
+--- a/internal/router/scheduler/fifo.go
++++ b/internal/router/scheduler/fifo.go
+@@ -120,7 +120,7 @@ func (s *FIFO) OnRequest(req HandlerReq) {
+ 	}
+ 
+ 	running := s.runningSet(req.Model)
+-	evict := s.planner.EvictionFor(req.Model, running)
++	evict := s.evictionFor(req.Model, running)
+ 
+ 	// (3) Fast path: ready, nothing to evict, and nobody is evicting us.
+ 	if state == process.StateReady && len(evict) == 0 && !collidesWith(req.Model, evict, s.active) {
+@@ -460,7 +460,7 @@ func (s *FIFO) drainQueue() {
+ 			continue
+ 		}
+ 		running := s.runningSet(req.Model)
+-		evict := s.planner.EvictionFor(req.Model, running)
++		evict := s.evictionFor(req.Model, running)
+ 		if state == process.StateReady && len(evict) == 0 && !collidesWith(req.Model, evict, s.active) {
+ 			s.logger.Debugf("%s: queued request for model %s now served fast-path", s.name, req.Model)
+ 			s.grantHandler(req, req.Model)
+@@ -554,6 +554,15 @@ func slicesOverlap(xs, ys []string) bool {
+ 	return false
+ }
+ 
++// evictionFor asks the planner which running models to stop. Planners that
++// implement BusyAwareSwapper also get the in-flight request count per model.
++func (s *FIFO) evictionFor(target string, running []string) []string {
++	if b, ok := s.planner.(BusyAwareSwapper); ok {
++		return b.EvictionForBusy(target, running, s.inFlight)
++	}
++	return s.planner.EvictionFor(target, running)
++}
++
+ // conflictsWithInFlight reports whether any model in evict is still handling
+ // requests. Stopping a busy process would cancel its callers' connections, so
+ // the scheduler defers the swap until those callers finish.
+diff --git a/internal/router/scheduler/scheduler.go b/internal/router/scheduler/scheduler.go
+index a791bd0..a294cc4 100644
+--- a/internal/router/scheduler/scheduler.go
++++ b/internal/router/scheduler/scheduler.go
+@@ -43,6 +43,13 @@ type Swapper interface {
+ 	OnSwapStart(target string, running []string)
+ }
+ 
++// BusyAwareSwapper is an optional extension of Swapper: a planner that
++// implements it receives the in-flight counts per model, so that among otherwise equal choices
++// it evicts an idle model instead of one that is serving a request. Pure decision; must not log.
++type BusyAwareSwapper interface {
++	EvictionForBusy(target string, running []string, inFlight map[string]int) []string
++}
++
+ // Scheduler decides what happens to each event the router's run loop receives.
+ // All methods run on that single run-loop goroutine, so implementations need no
+ // internal locking for their own state.
+diff --git a/internal/server/selector.go b/internal/server/selector.go
+index a9b5bb1..0dfb476 100644
+--- a/internal/server/selector.go
++++ b/internal/server/selector.go
+@@ -34,10 +34,10 @@ type spilloverTarget struct {
+ }
+ 
+ type selectorSpilloverState struct {
+-	mu        sync.Mutex
++	mu        *sync.Mutex // shared by all spillover selectors
+ 	spillover int
+ 	targets   []spilloverTarget
+-	inflight  map[string]int
++	inflight  map[string]int // shared by all spillover selectors, keyed by model ID
+ 	rr        uint64
+ }
+ 
+@@ -47,6 +47,10 @@ type selectorSpilloverTracker struct {
+ 
+ func newSelectorSpilloverTracker(cfg config.Config) *selectorSpilloverTracker {
+ 	tracker := &selectorSpilloverTracker{states: make(map[string]*selectorSpilloverState)}
++	// Selectors that share targets (a model ID and its aliases) must see each other's
++	// in-flight requests, otherwise a second request through another selector queues behind a busy twin.
++	sharedMu := &sync.Mutex{}
++	sharedInflight := make(map[string]int)
+ 	for selectorID, selector := range cfg.Selectors {
+ 		if selector.Strategy != config.SelectorStrategySpillover {
+ 			continue
+@@ -54,7 +58,8 @@ func newSelectorSpilloverTracker(cfg config.Config) *selectorSpilloverTracker {
+ 		state := &selectorSpilloverState{
+ 			spillover: selector.Settings.Spillover,
+ 			targets:   make([]spilloverTarget, 0, len(selector.Targets)),
+-			inflight:  make(map[string]int, len(selector.Targets)),
++			inflight:  sharedInflight,
++			mu:        sharedMu,
+ 		}
+ 		for _, target := range selector.Targets {
+ 			modelID, local := cfg.RealModelName(target)

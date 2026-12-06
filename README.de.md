@@ -1,0 +1,51 @@
+# Sprachmodelle auf der Intel Arc Pro B70 (Kurzfassung)
+
+Erfahrungen und Messwerte aus drei Monaten Betrieb von `llama.cpp` (SYCL) auf der
+**Intel Arc Pro B70** (32 GB, Battlemage), als eGPU über Thunderbolt/USB4, mit
+Stromsparen und seit Dezember mit zwei Karten hinter einem Endpunkt. Die
+ausführliche Fassung ist englisch: [README.md](README.md).
+
+**Zu den Patches:** Wir betreiben einen eigenen Patchsatz für llama.cpp. Alle Zahlen
+sind als „Upstream“ (mit normalem llama.cpp nachstellbar) oder „gepatcht“
+gekennzeichnet. Kurz: Mit aktuellem llama.cpp brauchen die meisten Modelle keine
+Patches mehr. Die Ausnahmen sind GLM-4.7 Flash (zwei- bis dreimal so schnell) und
+Inkling 2 Mini (läuft mit Upstream-SYCL gar nicht). Diese beiden Teile liegen als Diff
+gegen `b12809` unter [patches/llama.cpp/](patches/llama.cpp/), ohne Gewähr; der Rest
+bleibt privat. [docs/upstream-vs-patched.md](docs/upstream-vs-patched.md)
+
+## Das Wichtigste
+
+* **Ohne vollen 32-GiB-BAR ist die Karte unsichtbar.** Mit kleinerem BAR bindet
+  `xe` zwar, aber Level Zero lehnt die Karte ab. An Thunderbolt-Rechnern ist das
+  eine Frage der Adressfenster (`pci=realloc,hpmmioprefsize=48G`), nicht des
+  BIOS-Schalters. [docs/hardware-egpu.md](docs/hardware-egpu.md)
+* **Als eGPU kostet sie beim Rechnen nichts.** USB4-Gehäuse und Thunderbolt-3-Gehäuse:
+  45,0 gegen 44,9 Token/s, Ausgabe bitgleich. Die Anbindung zählt nur beim Laden.
+* **Tempo mit Upstream-llama.cpp** (b12809, Ausgabe kurz / nach 9,5K / bei 86K):
+  Ornith 1.5 35B 104 / 97 / 63, Nemotron 3.5 30B 107 / 102 / 69, Qwen3.8 27B mit MTP
+  58 / 49 / 35, Gemma 4 31B mit MTP 65 / 58 / 51, GLM-4.7 Flash 44 / 33 / 10
+  (gepatcht 91 / 79 / 34).
+* **Spekulatives Decoding ist der größte Hebel:** MTP bei Qwen3.8 1,9-fach, bei
+  Gemma 4 31B 2,3-fach, DFlash bei Muse Glimmer 1,7-fach; `ngram-mod` beim
+  Abschreiben mit kleinen Änderungen rund fünffach.
+* **KV `q8_0` ist seit November schneller als f16** (dichte Modelle bei 86K
+  +23 bis +37 %). Im September war es umgekehrt. Alte Regeln neu messen.
+  [docs/kv-cache-and-speculative.md](docs/kv-cache-and-speculative.md)
+* **Stromsparen:** Nach 10 Minuten entladen, Karte und Gehäusebrücke vom PCI abmelden,
+  Gehäuse per Steckdose aus: 69 W → 0 W. Erste Antwort nach dem Wecken in 18–27 s.
+  Skripte (Init mit vollem BAR, Schläfer, Weck-Wrapper) unter [scripts/](scripts/).
+* **Nie einen rechnenden llama-server hart beenden:** Das löste zwei Engine-Resets aus.
+* **Leistungsgrenze statt Temperatur:** Unter Dauerlast hängt die Karte an 230 W.
+  Am heißesten wird der VRAM (92 °C), nicht der Chip.
+* **llama.cpp meldet keinen Fehler, wenn ein Modell nicht passt**, sondern lagert über
+  den Treiber in den Hauptspeicher aus und läuft mit etwa 1 % Tempo. Mindestens
+  1,5 GiB frei lassen. [docs/operations.md](docs/operations.md)
+* **Zwei Karten, ein Endpunkt:** ein llama-swap mit Router `matrix`, jedes Modell als
+  Zwilling hinter einem `spillover`-Selector, die dritte gleichzeitige Anfrage bekommt
+  sofort HTTP 429. Unser Patch für llama-swap (ruhendes Modell zuerst verdrängen) liegt
+  unter [patches/llama-swap/](patches/llama-swap/), die Config mit allen 13 Modellen unter
+  [examples/llama-swap-two-cards-full.yaml](examples/llama-swap-two-cards-full.yaml).
+
+Gemessen auf eigener Hardware (Minisforum MS-02 Ultra, Gehäuse Minisforum AG02 und
+Razer Core X), ausgewertet mit Hilfe von KI-Assistenten. Kleine Stichproben, deutsche
+Testtexte; Einzelheiten zu den Grenzen im englischen README.
