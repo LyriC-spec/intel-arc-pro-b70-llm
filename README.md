@@ -100,6 +100,9 @@ both cards. A third concurrent request gets HTTP 429 immediately.
 * Stock llama-swap may evict a model that is still computing when an idle one
   could go. Our fix (busy-aware eviction plus shared spillover counters, with tests)
   is in [patches/llama-swap/](patches/llama-swap/).
+* A client that sends a small title request next to the first message would start
+  the same model on the second card as well. A second patch keeps requests without
+  tools on the twin that is already running, so selecting one model wakes one card.
 
 Config: [examples/llama-swap-two-cards.yaml](examples/llama-swap-two-cards.yaml) (short,
 two models) and [examples/llama-swap-two-cards-full.yaml](examples/llama-swap-two-cards-full.yaml)
@@ -113,7 +116,7 @@ two models) and [examples/llama-swap-two-cards-full.yaml](examples/llama-swap-tw
 | [examples/](examples/) | llama-swap configs for two cards (short and full) |
 | [scripts/](scripts/) | eGPU init with full BAR, power-saving sleeper, wake-and-pick wrapper, systemd units |
 | [patches/llama.cpp/](patches/llama.cpp/) | SYCL patches for GLM-4.7 Flash and Inkling 2 Mini (against `b12809`) |
-| [patches/llama-swap/](patches/llama-swap/) | busy-aware eviction for the matrix router (against v279) |
+| [patches/llama-swap/](patches/llama-swap/) | busy-aware eviction and side requests on the running twin (against v279) |
 
 ## Setup
 

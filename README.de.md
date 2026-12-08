@@ -42,8 +42,10 @@ bleibt privat. [docs/upstream-vs-patched.md](docs/upstream-vs-patched.md)
   1,5 GiB frei lassen. [docs/operations.md](docs/operations.md)
 * **Zwei Karten, ein Endpunkt:** ein llama-swap mit Router `matrix`, jedes Modell als
   Zwilling hinter einem `spillover`-Selector, die dritte gleichzeitige Anfrage bekommt
-  sofort HTTP 429. Unser Patch für llama-swap (ruhendes Modell zuerst verdrängen) liegt
-  unter [patches/llama-swap/](patches/llama-swap/), die Config mit allen 13 Modellen unter
+  sofort HTTP 429. Unsere zwei Patches für llama-swap (ruhendes Modell zuerst verdrängen;
+  kleine Anfragen ohne Werkzeuge wie der Sitzungstitel bleiben auf der laufenden Karte,
+  ein gewähltes Modell weckt also nur eine Karte) liegen unter
+  [patches/llama-swap/](patches/llama-swap/), die Config mit allen 13 Modellen unter
   [examples/llama-swap-two-cards-full.yaml](examples/llama-swap-two-cards-full.yaml).
 
 Gemessen auf eigener Hardware (Minisforum MS-02 Ultra, Gehäuse Minisforum AG02 und

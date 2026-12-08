@@ -1,0 +1,305 @@
+diff --git a/internal/server/selector.go b/internal/server/selector.go
+index 0dfb476..731622b 100644
+--- a/internal/server/selector.go
++++ b/internal/server/selector.go
+@@ -1,14 +1,19 @@
+ package server
+ 
+ import (
++	"bytes"
+ 	"cmp"
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"io"
+ 	"net/http"
+ 	"slices"
++	"strings"
+ 	"sync"
+ 
++	"github.com/tidwall/gjson"
++
+ 	"github.com/mostlygeek/llama-swap/internal/chain"
+ 	"github.com/mostlygeek/llama-swap/internal/config"
+ 	"github.com/mostlygeek/llama-swap/internal/process"
+@@ -38,6 +43,7 @@ type selectorSpilloverState struct {
+ 	spillover int
+ 	targets   []spilloverTarget
+ 	inflight  map[string]int // shared by all spillover selectors, keyed by model ID
++	side      map[string]int // side requests among inflight, shared like inflight
+ 	rr        uint64
+ }
+ 
+@@ -51,6 +57,7 @@ func newSelectorSpilloverTracker(cfg config.Config) *selectorSpilloverTracker {
+ 	// in-flight requests, otherwise a second request through another selector queues behind a busy twin.
+ 	sharedMu := &sync.Mutex{}
+ 	sharedInflight := make(map[string]int)
++	sharedSide := make(map[string]int)
+ 	for selectorID, selector := range cfg.Selectors {
+ 		if selector.Strategy != config.SelectorStrategySpillover {
+ 			continue
+@@ -59,6 +66,7 @@ func newSelectorSpilloverTracker(cfg config.Config) *selectorSpilloverTracker {
+ 			spillover: selector.Settings.Spillover,
+ 			targets:   make([]spilloverTarget, 0, len(selector.Targets)),
+ 			inflight:  sharedInflight,
++			side:      sharedSide,
+ 			mu:        sharedMu,
+ 		}
+ 		for _, target := range selector.Targets {
+@@ -83,6 +91,11 @@ func newSelectorSpilloverTracker(cfg config.Config) *selectorSpilloverTracker {
+ }
+ 
+ func (t *selectorSpilloverTracker) release(selectorID, target string) {
++	t.releaseKind(selectorID, target, false)
++}
++
++// releaseKind is release for a request reserved with strategySpilloverKind.
++func (t *selectorSpilloverTracker) releaseKind(selectorID, target string, side bool) {
+ 	if t == nil {
+ 		return
+ 	}
+@@ -94,6 +107,9 @@ func (t *selectorSpilloverTracker) release(selectorID, target string) {
+ 	for _, candidate := range state.targets {
+ 		if candidate.target == target && state.inflight[candidate.modelID] > 0 {
+ 			state.inflight[candidate.modelID]--
++			if side && state.side[candidate.modelID] > 0 {
++				state.side[candidate.modelID]--
++			}
+ 			break
+ 		}
+ 	}
+@@ -140,13 +156,15 @@ func CreateSelectorMiddleware(s *Server) chain.Middleware {
+ 			}
+ 
+ 			var target string
++			side := false
+ 			switch selector.Strategy {
+ 			case config.SelectorStrategyPin:
+ 				target, err = strategyPin(selector)
+ 			case config.SelectorStrategyWarm:
+ 				target, err = strategyWarm(s.cfg, selector, s.local.RunningModels())
+ 			case config.SelectorStrategySpillover:
+-				target, err = strategySpillover(model, spillovers, s.local.RunningModels())
++				side = isSideRequest(r)
++				target, err = strategySpilloverKind(model, spillovers, s.local.RunningModels(), side)
+ 			case config.SelectorStrategyFit:
+ 				target, err = strategyFit(r.Context(), s.cfg, selector, s.local)
+ 				if errors.Is(err, errNoFit) {
+@@ -164,22 +182,22 @@ func CreateSelectorMiddleware(s *Server) chain.Middleware {
+ 			updated, err := swaputil.ReplaceRequestModel(r, model, target)
+ 			if err != nil {
+ 				if selector.Strategy == config.SelectorStrategySpillover {
+-					spillovers.release(model, target)
++					spillovers.releaseKind(model, target, side)
+ 				}
+ 				swaputil.SendResponse(w, r, http.StatusBadRequest, err.Error())
+ 				return
+ 			}
+ 
+-			s.logs.ProxyLogs.Debugf("selector: id=%s target=%s", model, target)
++			s.logs.ProxyLogs.Debugf("selector: id=%s target=%s side=%v", model, target, side)
+ 
+ 			if selector.Strategy == config.SelectorStrategySpillover {
+ 				modelConfig, _, local := s.cfg.FindConfig(target)
+ 				if local && modelConfig.Compat.IgnoreWebsockets && swaputil.IsWebSocketUpgrade(updated) {
+ 					// strategySpillover reserves while choosing. Release immediately
+ 					// so a long-lived ignored websocket does not affect later choices.
+-					spillovers.release(model, target)
++					spillovers.releaseKind(model, target, side)
+ 				} else {
+-					defer spillovers.release(model, target)
++					defer spillovers.releaseKind(model, target, side)
+ 				}
+ 			}
+ 			next.ServeHTTP(w, withSelectorContext(updated, model))
+@@ -214,7 +232,34 @@ func strategyWarm(cfg config.Config, selector config.SelectorConfig, running map
+ 	return selector.Targets[0], nil
+ }
+ 
++// A side request is a small JSON request without tools, such as the title request
++// a client sends together with the first message of a session. It must not start a second twin (on a
++// second GPU): while a twin is running or starting, it queues there. A main request does not count side requests as load, so the
++// order in which both arrive does not matter.
++const sideRequestMaxBody = 32 << 10
++
++func isSideRequest(r *http.Request) bool {
++	if r.Method != http.MethodPost || !strings.Contains(r.Header.Get("Content-Type"), "application/json") {
++		return false
++	}
++	if r.ContentLength > sideRequestMaxBody {
++		return false
++	}
++	body, err := io.ReadAll(io.LimitReader(r.Body, sideRequestMaxBody+1))
++	rest := r.Body
++	r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), rest))
++	if err != nil || len(body) > sideRequestMaxBody {
++		return false
++	}
++	tools := gjson.GetBytes(body, "tools")
++	return !tools.Exists() || tools.Type == gjson.Null || (tools.IsArray() && len(tools.Array()) == 0)
++}
++
+ func strategySpillover(selectorID string, tracker *selectorSpilloverTracker, running map[string]process.ProcessState) (string, error) {
++	return strategySpilloverKind(selectorID, tracker, running, false)
++}
++
++func strategySpilloverKind(selectorID string, tracker *selectorSpilloverTracker, running map[string]process.ProcessState, side bool) (string, error) {
+ 	if tracker == nil || tracker.states[selectorID] == nil {
+ 		return "", fmt.Errorf("spillover selector %q is not configured", selectorID)
+ 	}
+@@ -251,17 +296,58 @@ func strategySpillover(selectorID string, tracker *selectorSpilloverTracker, run
+ 		if len(cold) == 0 {
+ 			return "", fmt.Errorf("selector %q has no available spillover targets", selectorID)
+ 		}
+-		return state.reserve(cold[0]), nil
++		return state.reserveKind(cold[0], side), nil
+ 	}
+ 
+-	minimum := state.minimum(active)
++	if side {
++		return state.reserveLeastBusyKind(active, true), nil
++	}
++	minimum := state.minimumMain(active)
+ 	if minimum < state.spillover {
+-		return state.reserveLeastBusy(active), nil
++		return state.reserveLeastBusyKind(active, false), nil
+ 	}
+ 	if len(cold) > 0 {
+-		return state.reserve(cold[0]), nil
++		return state.reserveKind(cold[0], false), nil
+ 	}
+-	return state.reserveLeastBusy(active), nil
++	return state.reserveLeastBusyKind(active, false), nil
++}
++
++func (s *selectorSpilloverState) reserveKind(target spilloverTarget, side bool) string {
++	if side {
++		s.side[target.modelID]++
++	}
++	return s.reserve(target)
++}
++
++// reserveLeastBusyKind picks among targets with the fewest main requests, then the fewest requests in total.
++func (s *selectorSpilloverState) reserveLeastBusyKind(targets []spilloverTarget, side bool) string {
++	minimum := s.minimumMain(targets)
++	tied := make([]spilloverTarget, 0, len(targets))
++	for _, target := range targets {
++		if s.inflight[target.modelID]-s.side[target.modelID] == minimum {
++			tied = append(tied, target)
++		}
++	}
++	least := s.minimum(tied)
++	best := make([]spilloverTarget, 0, len(tied))
++	for _, target := range tied {
++		if s.inflight[target.modelID] == least {
++			best = append(best, target)
++		}
++	}
++	target := best[s.rr%uint64(len(best))]
++	s.rr++
++	return s.reserveKind(target, side)
++}
++
++func (s *selectorSpilloverState) minimumMain(targets []spilloverTarget) int {
++	minimum := -1
++	for _, target := range targets {
++		if count := s.inflight[target.modelID] - s.side[target.modelID]; minimum < 0 || count < minimum {
++			minimum = count
++		}
++	}
++	return minimum
+ }
+ 
+ func (s *selectorSpilloverState) reserve(target spilloverTarget) string {
+diff --git a/internal/server/selector_side_test.go b/internal/server/selector_side_test.go
+new file mode 100644
+index 0000000..f7c4ac7
+--- /dev/null
++++ b/internal/server/selector_side_test.go
+@@ -0,0 +1,86 @@
++package server
++
++import (
++	"io"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/mostlygeek/llama-swap/internal/config"
++	"github.com/mostlygeek/llama-swap/internal/process"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// Side requests (no tools) never wake a second twin while one is running or starting.
++func sideTestTracker() *selectorSpilloverTracker {
++	return newSelectorSpilloverTracker(config.Config{
++		Models: map[string]config.ModelConfig{"x.1": {}, "x.2": {}},
++		Selectors: map[string]config.SelectorConfig{
++			"x": {Strategy: config.SelectorStrategySpillover, Targets: []string{"x.1", "x.2"}, Settings: config.SelectorSettings{Spillover: 1}},
++		},
++	})
++}
++
++func TestSideRequest_MainFirstThenSideStays(t *testing.T) {
++	tr := sideTestTracker()
++	main, err := strategySpilloverKind("x", tr, nil, false)
++	require.NoError(t, err)
++	assert.Equal(t, "x.1", main)
++	side, err := strategySpilloverKind("x", tr, map[string]process.ProcessState{"x.1": process.StateStarting}, true)
++	require.NoError(t, err)
++	assert.Equal(t, "x.1", side)
++}
++
++func TestSideRequest_SideFirstThenMainStays(t *testing.T) {
++	tr := sideTestTracker()
++	side, err := strategySpilloverKind("x", tr, nil, true)
++	require.NoError(t, err)
++	assert.Equal(t, "x.1", side)
++	main, err := strategySpilloverKind("x", tr, map[string]process.ProcessState{"x.1": process.StateStarting}, false)
++	require.NoError(t, err)
++	assert.Equal(t, "x.1", main)
++}
++
++func TestSideRequest_TwoMainsStillSpill(t *testing.T) {
++	tr := sideTestTracker()
++	running := map[string]process.ProcessState{"x.1": process.StateReady}
++	a, _ := strategySpilloverKind("x", tr, running, false)
++	b, _ := strategySpilloverKind("x", tr, running, false)
++	assert.Equal(t, "x.1", a)
++	assert.Equal(t, "x.2", b)
++}
++
++func TestSideRequest_MainPlusSideThenSecondMainSpills(t *testing.T) {
++	tr := sideTestTracker()
++	running := map[string]process.ProcessState{"x.1": process.StateReady}
++	a, _ := strategySpilloverKind("x", tr, running, false)
++	s, _ := strategySpilloverKind("x", tr, running, true)
++	b, _ := strategySpilloverKind("x", tr, running, false)
++	assert.Equal(t, []string{"x.1", "x.1", "x.2"}, []string{a, s, b})
++}
++
++func TestSideRequest_ReleaseKeepsCountsConsistent(t *testing.T) {
++	tr := sideTestTracker()
++	running := map[string]process.ProcessState{"x.1": process.StateReady}
++	s, _ := strategySpilloverKind("x", tr, running, true)
++	tr.releaseKind("x", s, true)
++	st := tr.states["x"]
++	assert.Equal(t, 0, st.inflight["x.1"])
++	assert.Equal(t, 0, st.side["x.1"])
++}
++
++func TestIsSideRequest(t *testing.T) {
++	mk := func(body string) bool {
++		r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body))
++		r.Header.Set("Content-Type", "application/json")
++		got := isSideRequest(r)
++		rest, _ := io.ReadAll(r.Body)
++		assert.Equal(t, body, string(rest), "body must stay readable")
++		return got
++	}
++	assert.True(t, mk(`{"model":"x","messages":[{"role":"user","content":"title"}]}`))
++	assert.True(t, mk(`{"model":"x","messages":[],"tools":[]}`))
++	assert.False(t, mk(`{"model":"x","messages":[],"tools":[{"type":"function","function":{"name":"glob"}}]}`))
++	assert.False(t, mk(`{"model":"x","messages":[{"role":"user","content":"`+strings.Repeat("a", 40000)+`"}]}`))
++}
