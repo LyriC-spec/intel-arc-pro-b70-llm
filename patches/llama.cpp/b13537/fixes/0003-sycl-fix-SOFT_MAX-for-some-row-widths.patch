@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LyriC-spec <53334051+LyriC-spec@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:53:52 +0100
+Subject: [PATCH 3/4] sycl : fix SOFT_MAX for some row widths
+
+The local buffer was too small when the work-group had more than WARP_SIZE warps,
+for example at widths 496 and 1000. Reported as #35541.
+
+Assisted-by: Claude Code
+---
+ ggml/src/ggml-sycl/softmax.cpp | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-sycl/softmax.cpp b/ggml/src/ggml-sycl/softmax.cpp
+index c6d38be39..ae8224cea 100644
+--- a/ggml/src/ggml-sycl/softmax.cpp
++++ b/ggml/src/ggml-sycl/softmax.cpp
+@@ -261,7 +261,8 @@ static void soft_max_f32_sycl(const float *x, const T *mask,
+                               const soft_max_params &params,
+                               dpct::queue_ptr stream, int device) {
+     int nth = WARP_SIZE;
+-    int max_block_size = ggml_sycl_info().max_work_group_sizes[device];
++    // the kernel templates use blocks of at most 1024
++    int max_block_size = std::min(ggml_sycl_info().max_work_group_sizes[device], 1024);
+     const int64_t ncols_x = params.ncols;
+ 
+     while (nth < ncols_x && nth < max_block_size) nth *= 2;
+@@ -269,8 +270,10 @@ static void soft_max_f32_sycl(const float *x, const T *mask,
+ 
+     const dpct::dim3 block_dims(nth, 1, 1);
+     const dpct::dim3 block_nums(params.ne01, params.ne02, params.ne03);
++    // buf_iw needs max(nwarps, WARP_SIZE) values, the cached row starts after them
++    const int    n_warp_vals   = std::max(nth / WARP_SIZE, WARP_SIZE);
+     const size_t nbytes_shared =
+-        (GGML_PAD(ncols_x, WARP_SIZE) + WARP_SIZE) * sizeof(float);
++        (GGML_PAD(ncols_x, WARP_SIZE) + n_warp_vals) * sizeof(float);
+ 
+     const int id       = get_current_device_id();
+     const size_t smpbo = ggml_sycl_info().devices[id].smpbo;
+@@ -280,7 +283,7 @@ static void soft_max_f32_sycl(const float *x, const T *mask,
+             x, mask, sinks, dst, params, stream, block_dims, block_nums,
+             nbytes_shared);
+     } else {
+-        const size_t nbytes_shared_low = WARP_SIZE * sizeof(float);
++        const size_t nbytes_shared_low = n_warp_vals * sizeof(float);
+ 
+         stream->submit([&](sycl::handler &cgh) {
+             sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(

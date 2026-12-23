@@ -16,53 +16,49 @@ With expert weights from the first eight Ornith layers on the CPU, the first tok
 
 **Deutsche Kurzfassung:** [README.de.md](README.de.md)
 
-> **About patches.** We run our own patch set on top of llama.cpp. Everything below
-> either says "upstream" (what you can reproduce with plain llama.cpp) or "patched"
-> (our build), and [docs/upstream-vs-patched.md](docs/upstream-vs-patched.md) shows
-> the difference per model. Short version: on a current llama.cpp **most models need
-> no patches at all**. The two exceptions, **GLM-4.7 Flash** (2–3× faster decode) and
-> **Inkling 2 Mini** (faster prompt processing), are published as diffs in
-> [patches/llama.cpp/](patches/llama.cpp/), as is, against `b12809`. The rest of our
-> patch set stays private.
+> **About patches.** Everything below either says "upstream" (what you can reproduce with
+> plain llama.cpp) or "patched" (our build). Short version: on a current llama.cpp **no
+> model here needs a patch to run**, and most gain nothing from one. The clear exceptions
+> are **GLM-4.7 Flash** (1.8 to 3.2× faster decode) and **Inkling 2 Mini** (36 to 88 % faster
+> prompt processing). All our llama.cpp patches are in
+> [patches/llama.cpp/b13537/](patches/llama.cpp/b13537/): four bug fixes that should matter
+> for any Intel GPU, and five for speed, tested on this card only.
 >
 > **Correction (2026-12-23):** this page used to say that Inkling 2 Mini does not run on
 > upstream SYCL. That was imprecise, and it is outdated: older builds ran it with
 > attention on the CPU, very slowly, and since #34061 (merged 2026-12-12) upstream runs
-> it on the card. Numbers: [docs/upstream-vs-patched.md](docs/upstream-vs-patched.md#inkling-2-mini-on-current-upstream).
+> it on the card.
 
 ## Headline numbers (upstream llama.cpp)
 
-llama.cpp `b12809` plus two changes that are in upstream since `b13024` (GDN
-replay #32944, frexpf-free FP8 conversion #33035). Measured 2026-11-27, one card,
-flash attention on, everything on the GPU. German test prompts of ~9.5K and ~86K
-tokens; decode = 200 tokens at temperature 0.
+Plain llama.cpp `b13537`, no patches. Measured 2026-12-20 through `llama-server`, one card,
+flash attention on, everything on the GPU. German prompts of about 9K and 80K tokens (the
+count depends on the tokenizer), answers of up to 700 tokens, mean of two starts, tok/s.
 
-| Model | Quant | Context | KV | Speculation | Prefill 9.5K / 86K | Decode short / after 9.5K / at 86K |
-|---|---|---:|---|---|---:|---:|
-| Ornith 1.5 35B-A3B (MoE) | Q5_K_M | 256K | f16 | – | **3,312 / 2,567** | **104 / 97 / 63** |
-| Nemotron 3.5 Lightning 30B-A3B | UD-Q5_K_XL | 128K | f16 | – | 2,460 / 2,133 | 107 / 102 / 69 |
-| Qwen3.8 27B (dense) | UD-Q5_K_M | 128K | f16 | MTP, n-max 3 | 1,161 / 906 | 58 / 49 / 35 |
-| Qwen3.8 27B (dense) | UD-Q5_K_M | 128K | f16 | – | 1,198 / 962 | 25 / 24 / 17 |
-| Gemma 4 31B (dense) | Unsloth QAT UD-Q4_K_XL | 192K | q8_0 | MTP head, n-max 3 | 854 / 633 | 65 / 58 / 51 |
-| Muse Glimmer 30B (dense) | UD-Q6_K_XL | 128K | q8_0 | DFlash, n-max 3 | 1,255 / 1,119 | 48 / 38 / 41 |
-| Mistral Small 3.2 24B | Q6_K | 128K | q8_0 | – | –¹ | 27 / 24 / – |
-| GLM-4.7 Flash 30B-A3B (MLA) | UD-Q5_K_XL | 128K | f16 | MTP + ngram-mod | 1,356 / 467 | 44 / 33 / **10** |
+| Model | Quant | Context, KV | Speculation | Prefill 9K / 80K | Decode short / 9K / 80K |
+|---|---|---|---|---:|---:|
+| Ornith 1.5 35B-A3B | Q5_K_M | 256K, f16 | – | 3,321 / 2,542 | 111.0 / 103.1 / 65.6 |
+| Nemotron 3.5 Lightning 30B-A3B | UD-Q5_K_XL | 128K, f16 | MTP | 3,560 / 2,549 | 117.6 / 122.0 / 67.0 |
+| Inkling 2 Mini | UD-Q4_K_XL | 256K, f16 | DSpark, n-max 2 | 952 / 502 | 58.0 / 56.6 / 44.6 |
+| GLM-4.7 Flash 30B-A3B | UD-Q5_K_XL | 128K, f16 | MTP + ngram-mod | 1,386 / 478 | 54.5 / 39.3 / 10.0 |
+| Qwen4 35B-A3B¹ | UD-Q4_K_XL | 256K, q8_0 | – | 531 / 872 | 64.1 / 65.5 / 52.2 |
+| Muse Glimmer 1.5 30B | UD-Q4_K_XL | 128K, q8_0 | DFlash 2, n-max 3 | 1,258 / 1,119 | 58.3 / 60.8 / 52.6 |
+| Qwen3.8 27B | UD-Q5_K_M | 128K, f16 | MTP, n-max 3 | 1,183 / 907 | 51.8 / 53.9 / 32.3 |
+| Gemma 4 31B | QAT UD-Q4_K_XL | 192K, q8_0 | MTP, n-max 3 | 849 / 630 | 60.1 / 61.8 / 47.9 |
+| Mistral Small 3.2 24B | Q6_K | 128K, q8_0 | – | 1,460 / 864 | 27.2 / 24.0 / 13.6 |
 
-¹ The short prompt took 6.4 s; its token count with Mistral's tokenizer was not
-recorded. At 125K context, prefill ran at 714 tok/s (patched build).
+¹ Qwen4 keeps its per-layer embedding table (11 GB) in system RAM. That slows prompt
+processing down, and it depends on the host.
 
-With our patches, GLM-4.7 Flash decodes at **91 / 79 / 34** instead of
-44 / 33 / 10. For everything else the patched build is within ±2 % of upstream or
-slightly slower. Inkling 2 Mini is not in this table: on `b12809` its attention ran on
-the CPU. Current upstream runs it on the card. See
-[docs/upstream-vs-patched.md](docs/upstream-vs-patched.md); the GLM and Inkling
-parts are in [patches/llama.cpp/](patches/llama.cpp/).
+With our patches: GLM-4.7 Flash decodes at **98 / 82 / 32**, Inkling 2 Mini reads at
+**1,295 / 945**. Both builds side by side, and `llama-bench` numbers that you can compare
+with your own card: [docs/benchmarks.md](docs/benchmarks.md).
 
 Speculative decoding is the biggest lever on this card:
 
 * **MTP** heads: Qwen3.8 27B **1.9×** (40 vs 21 tok/s at temperature 0), Gemma 4 31B
   with Unsloth's separate head **2.3×** (56 vs 24), 2.5× at 88K context.
-* **DFlash** drafter for Muse Glimmer 30B: **1.7×**.
+* **DFlash** drafter for Muse Glimmer 30B (version 1.0): **1.7×**.
 * **`ngram-mod`** for copy-heavy output (rewriting a file with small edits): GLM
   190–210 vs 38–41 tok/s.
 
@@ -126,10 +122,11 @@ two models) and [examples/llama-swap-two-cards-full.yaml](examples/llama-swap-tw
 
 | Path | Content |
 |---|---|
-| [docs/](docs/) | hardware and eGPU notes, KV cache and speculative decoding, operations, upstream vs patched |
+| [docs/](docs/) | benchmarks, hardware and eGPU notes, KV cache and speculative decoding, operations, upstream vs patched |
 | [examples/](examples/) | llama-swap configs for two cards (short and full) |
 | [scripts/](scripts/) | eGPU init with full BAR, power-saving sleeper, wake-and-pick wrapper, systemd units |
-| [patches/llama.cpp/](patches/llama.cpp/) | SYCL patches for GLM-4.7 Flash and Inkling 2 Mini (against `b12809`) |
+| [patches/llama.cpp/b13537/](patches/llama.cpp/b13537/) | SYCL bug fixes and speed patches (against `b13537`) |
+| [patches/llama.cpp/b12809/](patches/llama.cpp/b12809/) | the older GLM-4.7 Flash and Inkling 2 patches |
 | [patches/llama-swap/](patches/llama-swap/) | busy-aware eviction and side requests on the running twin (against v279) |
 
 ## Setup
@@ -142,6 +139,9 @@ two models) and [examples/llama-swap-two-cards-full.yaml](examples/llama-swap-tw
 | 40/80 Gbit/s test | Two ASRock B70s, each in an Aoostar AG03. [Separate setup and build](benchmarks/b70-usb4-40-vs-80/method.md) |
 | Runtime | Intel compute runtime 26.35.39758, IGC 2.41.5, Level Zero loader 1.32, oneAPI 2026.1.3 |
 | Serving | llama-swap in Docker, one `llama-server` per model |
+
+The December numbers (`b13537`) come from a third B70 on a Ryzen mini PC (7940HS, 32 GB,
+USB4, link at x2).
 
 Earlier (September–November) the card ran on other hosts: a UGREEN NAS with
 Thunderbolt and a Ryzen mini PC (AMD USB4). Several lessons below come from there.

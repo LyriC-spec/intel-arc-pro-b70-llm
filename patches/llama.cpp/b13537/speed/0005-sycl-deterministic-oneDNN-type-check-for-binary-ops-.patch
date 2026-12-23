@@ -1,0 +1,227 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LyriC-spec <53334051+LyriC-spec@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:53:53 +0100
+Subject: [PATCH 5/9] sycl : deterministic oneDNN, type check for binary ops,
+ get_rows launch cap
+
+oneDNN is put into deterministic mode, binary ops only accept the type combinations the
+kernel computes, get_rows launches at most 2^28 work items at once.
+
+Assisted-by: Claude Code
+---
+ ggml/src/ggml-sycl/common.hpp    |  6 ++++
+ ggml/src/ggml-sycl/gemm.hpp      |  8 +++++
+ ggml/src/ggml-sycl/getrows.cpp   | 54 +++++++++++++++++++++++---------
+ ggml/src/ggml-sycl/ggml-sycl.cpp | 42 +++++++++++++++++++++++--
+ tests/test-backend-ops/other.cpp |  7 +++++
+ 5 files changed, 99 insertions(+), 18 deletions(-)
+
+diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
+index eebc4afc1..14e1ea56c 100644
+--- a/ggml/src/ggml-sycl/common.hpp
++++ b/ggml/src/ggml-sycl/common.hpp
+@@ -179,6 +179,12 @@ extern int g_ggml_sycl_memtrace;
+ extern int g_ggml_sycl_memtrace_step;
+ extern int g_ggml_sycl_graph_eviction_timeout;
+ 
++// runtime switches of the B70 patches, read and logged once in ggml_check_sycl
++// (ggml-sycl.cpp)
++extern int g_ggml_sycl_dnnl_deterministic;   // GGML_SYCL_DNNL_DETERMINISTIC, default 1
++extern int g_ggml_sycl_binbcast_guard;       // GGML_SYCL_BINBCAST_GUARD, default 1
++extern int g_ggml_sycl_getrows_chunk;        // GGML_SYCL_GETROWS_CHUNK, default 1
++
+ 
+ #define CHECK_TRY_ERROR(expr)                                            \
+   [&]() {                                                                \
+diff --git a/ggml/src/ggml-sycl/gemm.hpp b/ggml/src/ggml-sycl/gemm.hpp
+index f6e153c07..0b24d2c83 100644
+--- a/ggml/src/ggml-sycl/gemm.hpp
++++ b/ggml/src/ggml-sycl/gemm.hpp
+@@ -66,6 +66,14 @@ public:
+ #ifdef GGML_SYCL_F16
+         primitive_attr.set_fpmath_mode(dnnl::fpmath_mode::f16);
+ #endif
++        // without this, oneDNN may pick kernels with a parallel reduction for some shapes;
++        // their floating-point sum depends on the execution order (measured: partial blocks of 34..128, 512 and
++        // 992..1023 tokens not repeatable, 256 and 1024 repeatable). The attribute
++        // limits the choice to deterministic implementations. Upstream has no counterpart.
++        // GGML_SYCL_DNNL_DETERMINISTIC: 1 (default) = attribute set, 0 = as upstream; read in ggml_check_sycl.
++        if (g_ggml_sycl_dnnl_deterministic) {
++            primitive_attr.set_deterministic(true);
++        }
+ 
+         auto a_mem = dnnl::memory(a_in_md, eng, const_cast<void*>(a));
+         auto b_mem = dnnl::memory(b_in_md, eng, const_cast<void*>(b));
+diff --git a/ggml/src/ggml-sycl/getrows.cpp b/ggml/src/ggml-sycl/getrows.cpp
+index 7153506f3..7894874d3 100644
+--- a/ggml/src/ggml-sycl/getrows.cpp
++++ b/ggml/src/ggml-sycl/getrows.cpp
+@@ -114,18 +114,16 @@ static void k_get_rows_float(
+             /*size_t s0,*/ size_t s1, size_t s2, size_t s3,
+             /*size_t nb00,*/ size_t nb01, size_t nb02, size_t nb03,
+             size_t s10, size_t s11, size_t s12,
+-            int64_t i10_0, const sycl::nd_item<3> &item_ct1/*, size_t s13*/) {
++            int64_t i10_0, const sycl::nd_item<3> &item_ct1/*, size_t s13*/,
++            const int64_t g0_off) {   // first index of dims 1/2 of src1 in this launch (0 = upstream)
+ 
+     const int i00 = item_ct1.get_group(2) * item_ct1.get_local_range(2) +
+                     item_ct1.get_local_id(2);
+     const int64_t i10 = i10_0 + item_ct1.get_local_range(1) * item_ct1.get_group(1) +
+                     item_ct1.get_local_id(1);
+-    const int i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) +
+-                     item_ct1.get_local_id(0)) /
+-                    ne12;
+-    const int i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) +
+-                     item_ct1.get_local_id(0)) %
+-                    ne12;
++    const int64_t g0 = g0_off + item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0);
++    const int i11 = g0 / ne12;
++    const int i12 = g0 % ne12;
+ 
+     if (i00 >= ne00) {
+         return;
+@@ -422,14 +420,40 @@ static void get_rows_sycl_float(ggml_backend_sycl_context & ctx, const ggml_tens
+         dpct::has_capability_or_fail(stream->get_device(),
+                                      {sycl::aspect::fp16});
+ 
+-        get_rows_launch_chunked(ne11 * ne12, ne10, block_num_x, [&](const sycl::range<3> & block_nums, int64_t i10_0) {
+-            stream->parallel_for(
+-                sycl::nd_range<3>(block_nums * block_dims, block_dims),
+-                [=](sycl::nd_item<3> item_ct1) {
+-                    k_get_rows_float(src0_dd, src1_dd, dst_dd, ne00, ne12, s1, s2,
+-                                     s3, nb01, nb02, nb03, s10, s11, s12, i10_0, item_ct1);
+-                });
+-        });
++        // launches are capped at 2^28 work items: a single launch of 1.3e9 items left
++        // rows unwritten on the B70 (upstream caps at INT_MAX). We chunk over the rows of src1 (i10_0, as upstream #33657), then
++        // over dims 1/2 of src1 (g0_off). GGML_SYCL_GETROWS_CHUNK=0: upstream chunking only (default 1, read in ggml_check_sycl).
++        // work-group size by row length is not included: the group stays SYCL_GET_ROWS_BLOCK_SIZE.
++        if (g_ggml_sycl_getrows_chunk) {
++            const int64_t cap   = (int64_t) 1 << 28;
++            const int64_t per1  = (int64_t) block_num_x * SYCL_GET_ROWS_BLOCK_SIZE;          // work items per row of src1
++            GGML_ASSERT(per1 <= std::numeric_limits<int>::max());
++            const int64_t r1max = std::max<int64_t>(1, std::min<int64_t>(ne10, cap / per1));
++            const int64_t n0    = ne11 * ne12;                                                // extent of dim 0 of the launch range
++            for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += r1max) {
++                const int64_t r1   = std::min<int64_t>(r1max, ne10 - i10_0);
++                const int64_t max0 = std::max<int64_t>(1, cap / (r1 * per1));
++                for (int64_t g0_off = 0; g0_off < n0; g0_off += max0) {
++                    const int64_t c0 = std::min<int64_t>(max0, n0 - g0_off);
++                    const sycl::range<3> block_nums(c0, r1, block_num_x);
++                    stream->parallel_for(
++                        sycl::nd_range<3>(block_nums * block_dims, block_dims),
++                        [=](sycl::nd_item<3> item_ct1) {
++                            k_get_rows_float(src0_dd, src1_dd, dst_dd, ne00, ne12, s1, s2,
++                                             s3, nb01, nb02, nb03, s10, s11, s12, i10_0, item_ct1, g0_off);
++                        });
++                }
++            }
++        } else {
++            get_rows_launch_chunked(ne11 * ne12, ne10, block_num_x, [&](const sycl::range<3> & block_nums, int64_t i10_0) {
++                stream->parallel_for(
++                    sycl::nd_range<3>(block_nums * block_dims, block_dims),
++                    [=](sycl::nd_item<3> item_ct1) {
++                        k_get_rows_float(src0_dd, src1_dd, dst_dd, ne00, ne12, s1, s2,
++                                         s3, nb01, nb02, nb03, s10, s11, s12, i10_0, item_ct1, (int64_t) 0);
++                    });
++            });
++        }
+     }
+ 
+     GGML_UNUSED(dst);
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 2c746e492..03ef9fffc 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -126,6 +126,10 @@ int g_ggml_sycl_enable_xmx_esimd = 1;
+ int g_ggml_sycl_xmx_max_cols = GGML_SYCL_XMX_MAX_COLS_DEFAULT;
+ int g_ggml_sycl_xmx_glu_max_cols = GGML_SYCL_XMX_GLU_MAX_COLS;
+ int g_ggml_sycl_prioritize_dmmv = 0;
++// switches of the B70 patches (meaning: common.hpp), read in ggml_check_sycl
++int g_ggml_sycl_dnnl_deterministic = 1;
++int g_ggml_sycl_binbcast_guard = 1;
++int g_ggml_sycl_getrows_chunk = 1;
+ int g_ggml_sycl_xmx_gather_types = GGML_SYCL_XMX_GATHER_TYPES_DEFAULT;
+ int g_ggml_sycl_xmx_gather_shapes = GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT;
+ int g_ggml_sycl_xmx_emulated_hw = 0;
+@@ -519,6 +523,11 @@ static void ggml_check_sycl() try {
+         g_ggml_sycl_debug_sparse_fa = ggml_sycl_get_env("GGML_SYCL_SPARSE_FA_DEBUG", 0);
+         g_ggml_sycl_sparse_fa_margin = ggml_sycl_get_env("GGML_SYCL_SPARSE_FA_MARGIN", 256);
+ 
++        // switches of the B70 patches
++        g_ggml_sycl_dnnl_deterministic = ggml_sycl_get_env("GGML_SYCL_DNNL_DETERMINISTIC", 1);
++        g_ggml_sycl_binbcast_guard = ggml_sycl_get_env("GGML_SYCL_BINBCAST_GUARD", 1);
++        g_ggml_sycl_getrows_chunk = ggml_sycl_get_env("GGML_SYCL_GETROWS_CHUNK", 1);
++
+         GGML_SYCL_DEBUG("[SYCL] call ggml_check_sycl\n");
+ 
+         GGML_LOG_INFO("Build with Macros:\n");
+@@ -669,6 +678,11 @@ static void ggml_check_sycl() try {
+         GGML_LOG_INFO("  GGML_SYCL_SPARSE_FA_DEBUG: %d\n", g_ggml_sycl_debug_sparse_fa);
+         GGML_LOG_INFO("  GGML_SYCL_SPARSE_FA_MARGIN: %d\n", g_ggml_sycl_sparse_fa_margin);
+ 
++        // log the B70 switches once at start
++        GGML_LOG_INFO("  GGML_SYCL_DNNL_DETERMINISTIC: %d\n", g_ggml_sycl_dnnl_deterministic);
++        GGML_LOG_INFO("  GGML_SYCL_BINBCAST_GUARD: %d\n", g_ggml_sycl_binbcast_guard);
++        GGML_LOG_INFO("  GGML_SYCL_GETROWS_CHUNK: %d\n", g_ggml_sycl_getrows_chunk);
++
+ /* NOT REMOVE, keep it for next optimize for XMX.
+ #if defined(GGML_SYCL_SUPPORT_XMX) && !defined(GGML_SYCL_FORCE_MMQ)
+         fprintf(stderr, "%s: GGML_SYCL_SUPPORT_XMX: yes\n", __func__);
+@@ -8111,13 +8125,35 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+         case GGML_OP_VIEW:
+         case GGML_OP_PERMUTE:
+         case GGML_OP_TRANSPOSE:
+-        case GGML_OP_ADD:
+         case GGML_OP_ADD_ID:
++        case GGML_OP_REPEAT:
++            return true;
++        case GGML_OP_ADD:
+         case GGML_OP_SUB:
+         case GGML_OP_MUL:
+         case GGML_OP_DIV:
+-        case GGML_OP_REPEAT:
+-            return true;
++            {
++                // only the type combinations that ggml_sycl_op_bin_bcast computes;
++                // any other combination aborts there ("unsupported types") and now runs on the CPU instead. this patch set: the list is the one
++                // of binbcast.cpp@3e09b6332 in its order, including F16 + F32 -> F32 (#34567), BF16 under the same condition.
++                // Keep it in step with binbcast.cpp on every upstream update. GGML_SYCL_BINBCAST_GUARD=0: upstream (always true).
++                if (!g_ggml_sycl_binbcast_guard) {
++                    return true;
++                }
++                const ggml_type t0 = op->src[0]->type, t1 = op->src[1]->type, td = op->type;
++                if (t0 == GGML_TYPE_F32 && t1 == GGML_TYPE_F32 && td == GGML_TYPE_F32) return true;
++                if (t0 == GGML_TYPE_F16 && t1 == GGML_TYPE_F16 && td == GGML_TYPE_F16) return true;
++                if (t0 == GGML_TYPE_F16 && t1 == GGML_TYPE_F32 && td == GGML_TYPE_F16) return true;
++                if (t0 == GGML_TYPE_F16 && t1 == GGML_TYPE_F32 && td == GGML_TYPE_F32) return true;   // #34567
++                if (t0 == GGML_TYPE_I32 && t1 == GGML_TYPE_I32 && td == GGML_TYPE_I32) return true;
++                if (t0 == GGML_TYPE_I16 && t1 == GGML_TYPE_I16 && td == GGML_TYPE_I16) return true;
++                if (t0 == GGML_TYPE_F8_E4M3 && t1 == GGML_TYPE_F32 && td == GGML_TYPE_F8_E4M3) return true;
++#ifdef GGML_SYCL_HAS_BF16
++                if (t0 == GGML_TYPE_BF16 && t1 == GGML_TYPE_BF16 && td == GGML_TYPE_BF16) return true;
++                if (t0 == GGML_TYPE_BF16 && t1 == GGML_TYPE_F32 && td == GGML_TYPE_BF16) return true;
++#endif
++                return false;
++            }
+         case GGML_OP_ARGMAX:
+             return op->src[0]->type == GGML_TYPE_F32;
+         case GGML_OP_COUNT_EQUAL:
+diff --git a/tests/test-backend-ops/other.cpp b/tests/test-backend-ops/other.cpp
+index 2c355c124..ae8cddfbe 100644
+--- a/tests/test-backend-ops/other.cpp
++++ b/tests/test-backend-ops/other.cpp
+@@ -4077,6 +4077,13 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases)
+     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32,  2, 64, 8500000, 1, 1, false));
+     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16,  2, 64, 8500000, 1, 1, false));
+     test_cases.emplace_back(new test_get_rows(GGML_TYPE_Q4_0, 32, 64, 8500000, 1, 1, false));
++    // launch cap 2^28 in get_rows (GGML_SYCL_GETROWS_CHUNK), cases from our previous build : per-head bias
++    // gather of Inkling 2 (rows of 24 values; 65536 x 128 rows = 2^31 work items, 8 launches over dims 1/2), a split of dim 0
++    // with ne12 = 300 (offsets inside a sequence), and a small odd shape
++    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 24, 1025, 1280, 128, 1, false));
++    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 24, 1025, 65536, 128, 1, false));
++    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 24, 1025, 7000, 2, 300, false));
++    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 7, 33, 5, 3, 2, false));
+     for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+                           GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
+         test_cases.emplace_back(new test_get_rows_after_mul_mat(type));

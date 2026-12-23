@@ -2,9 +2,17 @@
 
 We have carried our own patches on top of llama.cpp's SYCL backend since
 September 2026. This page shows what they are worth, so you can judge what plain
-llama.cpp gives you. The parts for GLM-4.7 Flash and Inkling 2 Mini are published in
-[../patches/llama.cpp/](../patches/llama.cpp/) (column "Published" below); the rest stays
-private because it brings little on a current llama.cpp.
+llama.cpp gives you. Since December all of them are published in
+[../patches/llama.cpp/](../patches/llama.cpp/).
+
+**Current numbers (`b13537`, December) are in [benchmarks.md](benchmarks.md).** What is below is
+the November measurement, kept as history. Compared with it, three things changed:
+
+* Upstream runs Inkling 2 on the card and is as fast as our November build in decode.
+* Upstream reads prompts for Nemotron much faster than our older builds did (about 3,560
+  instead of 2,650 tok/s at 9K). We dropped the part of our patches that stood in the way.
+* We removed more of our own code: the ESIMD and small-batch MoE kernels, the XMX MoE GEMM
+  and most Inkling fusions. Upstream has equal or better versions.
 
 ## The measurement (2026-11-27)
 
@@ -71,25 +79,26 @@ build, tok/s:
 | Decode at ~86K | 44.6 | 46.6 | −4 % |
 
 So **you do not need our patch to run Inkling 2 on this card any more.** Decode is
-close (−4 to +7 %); our build reads prompts faster. The published `inkling2-sycl.patch`
-is for `b12809` only, the patched build in this table is newer and not published.
+close (−4 to +7 %); our build reads prompts faster. The published `b12809/inkling2-sycl.patch`
+is for `b12809` only. For `b13537` use
+[patch 0008](../patches/llama.cpp/b13537/), which gives 1,295 / 945 tok/s prefill.
 
 ## What the patches do (one sentence each)
 
 | Area | What it does | Measured gain | Published |
 |---|---|---|---|
-| MLA decode | Routes decode attention of MLA models through a copy-free oneMKL path instead of the generic tile kernel. | GLM decode mid +47 %, long +211 % | `glm47-sycl.patch` |
-| Batched 3D mat-mul | One kernel launch for many small slices instead of a loop per slice. | GLM +32 to +64 % | `glm47-sycl.patch` |
-| Small-batch MoE | Fused MoE mat-vec for 2–32 tokens: the verification steps of speculative decoding. | GLM +25 to +47 %; GLM with MTP 91 vs 62 tok/s with upstream's scheduler | `glm47-sycl.patch` |
-| Expert selection with bias | Fused top-k with routing bias (GLM). | +2 to +5 % | `glm47-sycl.patch` |
-| ESIMD MoE decode | ESIMD kernel for single-token MoE decode. | +2 to +4 % | `glm47-sycl.patch` |
-| XMX flash attention, head 256 | Matrix-engine flash-attention kernel for one query token at ≥ 64K KV, f16 KV only. | Ornith long decode +13 %, Qwen without MTP +5 % | no |
-| Deterministic oneDNN | Puts oneDNN into deterministic mode. | No cost. Without it, two identical runs at 83K produced different texts | no |
-| Inkling support | Flash attention with indexed per-head bias, NVFP4 experts in the XMX GEMM, fused graph chains. | on `b12809`: attention on the card instead of the CPU; chains +4–8 % prefill, +11–15 % decode | `inkling2-sycl.patch` (on top of the GLM patch) |
+| MLA decode | Routes decode attention of MLA models through a copy-free oneMKL path instead of the generic tile kernel. | GLM decode mid +47 %, long +211 % | `b12809/glm47-sycl.patch` |
+| Batched 3D mat-mul | One kernel launch for many small slices instead of a loop per slice. | GLM +32 to +64 % | `b12809/glm47-sycl.patch` |
+| Small-batch MoE | Fused MoE mat-vec for 2–32 tokens: the verification steps of speculative decoding. | GLM +25 to +47 %; GLM with MTP 91 vs 62 tok/s with upstream's scheduler | `b12809/glm47-sycl.patch` |
+| Expert selection with bias | Fused top-k with routing bias (GLM). | +2 to +5 % | `b12809/glm47-sycl.patch` |
+| ESIMD MoE decode | ESIMD kernel for single-token MoE decode. | +2 to +4 % | `b12809/glm47-sycl.patch` |
+| XMX flash attention, head 256 | Matrix-engine flash-attention kernel for one query token at ≥ 64K KV, f16 KV only. | Ornith long decode +13 %, Qwen without MTP +5 % | patch 0007 |
+| Deterministic oneDNN | Puts oneDNN into deterministic mode. | No cost. Without it, two identical runs at 83K produced different texts | patch 0005 |
+| Inkling support | Flash attention with indexed per-head bias, NVFP4 experts in the XMX GEMM, fused graph chains. | on `b12809`: attention on the card instead of the CPU; chains +4–8 % prefill, +11–15 % decode | `b12809/inkling2-sycl.patch` (on top of the GLM patch) |
 
 The published patches were cut out of the measured build and compile on `b12809`; the
 split patches themselves were not re-measured on the card. Details and switches:
-[../patches/llama.cpp/README.md](../patches/llama.cpp/README.md).
+[../patches/llama.cpp/b12809/README.md](../patches/llama.cpp/b12809/README.md).
 
 **Dropped over time**, because upstream caught up or the gain was not there:
 

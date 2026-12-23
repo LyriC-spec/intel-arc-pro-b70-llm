@@ -1,0 +1,1226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LyriC-spec <53334051+LyriC-spec@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:53:57 +0100
+Subject: [PATCH 7/9] sycl : XMX flash attention for head size 256 in
+ single-token decode
+
+Off by default: GGML_SYCL_FA_XMX_D256=1, used from GGML_SYCL_FA_XMX_D256_MIN_KV cells on.
+f16 KV only, 6 or 8 query heads per KV head. Adds the table entries for 2, 4 and 8 columns.
+
+Assisted-by: Claude Code
+---
+ ggml/src/ggml-sycl/fattn-tile.hpp          |   8 +-
+ ggml/src/ggml-sycl/fattn-xmx-d256-gqa8.hpp | 464 ++++++++++++++++++++
+ ggml/src/ggml-sycl/fattn-xmx-d256.hpp      | 465 +++++++++++++++++++++
+ ggml/src/ggml-sycl/fattn.cpp               |  93 +++++
+ ggml/src/ggml-sycl/ggml-sycl.cpp           |   9 +
+ tests/test-backend-ops/attention.cpp       |  57 ++-
+ 6 files changed, 1091 insertions(+), 5 deletions(-)
+ create mode 100644 ggml/src/ggml-sycl/fattn-xmx-d256-gqa8.hpp
+ create mode 100644 ggml/src/ggml-sycl/fattn-xmx-d256.hpp
+
+diff --git a/ggml/src/ggml-sycl/fattn-tile.hpp b/ggml/src/ggml-sycl/fattn-tile.hpp
+index 3385c3655..f7547165c 100644
+--- a/ggml/src/ggml-sycl/fattn-tile.hpp
++++ b/ggml/src/ggml-sycl/fattn-tile.hpp
+@@ -61,9 +61,11 @@ static constexpr uint32_t ggml_sycl_fattn_tile_get_config_fp16(const int DKQ, co
+     GGML_SYCL_FATTN_TILE_CONFIG_CASE(128, 128, 16, 256, 2,  64,  64)
+     GGML_SYCL_FATTN_TILE_CONFIG_CASE(128, 128, 32, 256, 2,  64,  64)
+ 
+-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(256, 256,  2,  64, 2,  64,  64)
+-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(256, 256,  4, 128, 2,  64,  64)
+-    GGML_SYCL_FATTN_TILE_CONFIG_CASE(256, 256,  8, 256, 2,  64,  64)
++    // D=256 with 2/4/8 columns: MTP verification steps with 2-4 queries at
++    // long context (Qwen3.8 27B at 86K: 90.8 ms per step with these entries, 93.9 without)
++    GGML_SYCL_FATTN_TILE_CONFIG_CASE(256, 256,  2, 256, 2, 128,  64)
++    GGML_SYCL_FATTN_TILE_CONFIG_CASE(256, 256,  4, 256, 2, 128,  64)
++    GGML_SYCL_FATTN_TILE_CONFIG_CASE(256, 256,  8, 256, 2,  32,  64)
+     GGML_SYCL_FATTN_TILE_CONFIG_CASE(256, 256, 16, 256, 2,  64,  64)
+     GGML_SYCL_FATTN_TILE_CONFIG_CASE(256, 256, 32, 256, 2,  64,  64)
+ 
+diff --git a/ggml/src/ggml-sycl/fattn-xmx-d256-gqa8.hpp b/ggml/src/ggml-sycl/fattn-xmx-d256-gqa8.hpp
+new file mode 100644
+index 000000000..24b3bc602
+--- /dev/null
++++ b/ggml/src/ggml-sycl/fattn-xmx-d256-gqa8.hpp
+@@ -0,0 +1,464 @@
++#pragma once
++
++// [B70-FA-XMX-D256-GQA8 v1, P3 S3] Same kernel as fattn-xmx-d256.hpp, specialised for GQA 8 (ornith15). P3 takes this file
++// from v19 (blob cd2820c2) unchanged except for this comment and the bias/row-list check in supported() below.
++// Same switches as fattn-xmx-d256.hpp (GGML_SYCL_FA_XMX_D256, _MIN_KV, _DEBUG_FINITE; _AB_DIAG in fattn.cpp).
++
++#include <sycl/sycl.hpp>
++#include <sycl/ext/oneapi/matrix/matrix.hpp>
++
++#include "common.hpp"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cfloat>
++#include <mutex>
++
++namespace b70_fa_xmx_gqa8 {
++namespace jm = sycl::ext::oneapi::experimental::matrix;
++using half = sycl::half;
++
++constexpr int D = 256;
++constexpr int GQA = 8;
++constexpr int QPAD = 16;
++constexpr int SPLIT_KEYS = 2048;
++constexpr int MAX_SPLITS = 128;
++constexpr int XSG = 16;
++constexpr int XNSG = 4;
++constexpr int KPAIRS = D / 2;
++constexpr int KPAD = 17;
++constexpr int BSTRIDE = KPAIRS * KPAD;
++constexpr int CSTRIDE = QPAD * 16;
++constexpr int WG = 256;
++constexpr int BLOCK_KEYS = XNSG * 16;
++constexpr int PV_KPAIRS = 16 / 2;
++constexpr int PV_PAD = 17;
++constexpr int PV_BSTRIDE = PV_KPAIRS * PV_PAD;
++
++class PrepareQ;
++class Fused;
++class Combine;
++class DebugQ;
++class DebugIntermediate;
++class DebugDst;
++
++static bool capability_ok(int device) {
++    if (device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
++        return false;
++    }
++    static std::array<std::once_flag, GGML_SYCL_MAX_DEVICES> once;
++    static std::array<bool, GGML_SYCL_MAX_DEVICES> okay{};
++    std::call_once(once.at(device), [device]() {
++        try {
++            const auto &dev = dpct::get_device(device);
++            const auto subgroups = dev.get_info<sycl::info::device::sub_group_sizes>();
++            const auto combinations =
++                dev.get_info<sycl::ext::oneapi::experimental::info::device::matrix_combinations>();
++            const bool has_sg16 = std::find(subgroups.begin(), subgroups.end(), XSG) != subgroups.end();
++            const bool has_matrix = dev.has(sycl::aspect::ext_intel_matrix);
++            const bool has_fp16 = dev.has(sycl::aspect::fp16);
++            const bool has_shape = std::any_of(combinations.begin(), combinations.end(), [](const auto &c) {
++                using matrix_type = sycl::ext::oneapi::experimental::matrix::matrix_type;
++                return c.msize == 16 && c.nsize == 16 && c.ksize == 16 &&
++                       c.atype == matrix_type::fp16 && c.btype == matrix_type::fp16 &&
++                       c.ctype == matrix_type::fp32 && c.dtype == matrix_type::fp32;
++            });
++            const size_t local_mem = dev.get_info<sycl::info::device::local_mem_size>();
++            constexpr size_t required = XNSG * CSTRIDE * sizeof(float) +
++                                        GQA * BLOCK_KEYS * sizeof(float) +
++                                        QPAD * 16 * sizeof(half) +
++                                        QPAD * D * sizeof(float);
++            okay.at(device) = has_sg16 && has_matrix && has_fp16 && has_shape && local_mem >= required;
++            GGML_LOG_INFO("[FA-XMX-D256-GQA8 capability] device=%d supported=%d sg16=%d matrix=%d fp16=%d "
++                          "shape=%d local_mem=%zu required=%zu\n",
++                          device, int(okay.at(device)), int(has_sg16), int(has_matrix), int(has_fp16),
++                          int(has_shape), local_mem, required);
++        } catch (const sycl::exception &error) {
++            okay.at(device) = false;
++            GGML_LOG_INFO("[FA-XMX-D256-GQA8 capability] device=%d query failed (%s)\n", device, error.what());
++        }
++    });
++    return okay.at(device);
++}
++
++static bool supported(int device, const ggml_tensor *dst) {
++    static const int enabled = ggml_sycl_get_env("GGML_SYCL_FA_XMX_D256", 0);
++    static const int min_kv = ggml_sycl_get_env("GGML_SYCL_FA_XMX_D256_MIN_KV", 65536);
++    if (enabled != 1 || !dst || dst->op != GGML_OP_FLASH_ATTN_EXT) {
++        return false;
++    }
++    const ggml_tensor *Q = dst->src[0];
++    const ggml_tensor *K = dst->src[1];
++    const ggml_tensor *V = dst->src[2];
++    const ggml_tensor *mask = dst->src[3];
++    const ggml_tensor *sinks = dst->src[4];
++    if (!Q || !K || !V || !mask || sinks) {
++        return false;
++    }
++    // [B70-FA-XMX-D256-GQA8 v1, P3 S3] no bias table (src[6]/src[7], #34061) and no K/V row list (src[5]): see fattn-xmx-d256.hpp
++    if (ggml_flash_attn_ext_has_bias(dst) || dst->src[7] || dst->src[5]) {
++        return false;
++    }
++    const gpu_arch arch = ggml_sycl_info().devices[device].hw_info.arch;
++    if (arch != gpu_arch::intel_gpu_bmg_g21 && arch != gpu_arch::intel_gpu_bmg_g31) {
++        return false;
++    }
++    if (Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 ||
++        mask->type != GGML_TYPE_F16 || dst->type != GGML_TYPE_F32) {
++        return false;
++    }
++    if (Q->ne[0] != D || K->ne[0] != D || V->ne[0] != D || Q->ne[1] != 1 ||
++        Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 || K->ne[1] != V->ne[1] ||
++        K->ne[2] != V->ne[2] || K->ne[2] < 1 || Q->ne[2] % K->ne[2] != 0) {
++        return false;
++    }
++    const int64_t gqa = Q->ne[2] / K->ne[2];
++    if (gqa != GQA) {
++        return false;
++    }
++    const int active_splits = (int(K->ne[1]) + SPLIT_KEYS - 1) / SPLIT_KEYS;
++    if (K->ne[1] < min_kv || K->ne[1] % BLOCK_KEYS != 0 || active_splits > MAX_SPLITS ||
++        mask->ne[0] < K->ne[1] ||
++        mask->ne[2] != 1 || mask->ne[3] != 1) {
++        return false;
++    }
++    // [B70-FA-XMX-HARDENING v1] Maskengate: der Kernel liest Maskenzeile 0 fuer die einzige Query-Zeile;
++    // die Zeile muss existieren und alle nkv Keys abdecken.
++    if (mask->ne[1] < Q->ne[1] || mask->nb[1] < size_t(K->ne[1]) * sizeof(half)) {
++        return false;
++    }
++    if (Q->nb[0] != sizeof(float) || K->nb[0] != sizeof(half) || V->nb[0] != sizeof(half) ||
++        mask->nb[0] != sizeof(half) || dst->nb[0] != sizeof(float)) {
++        return false;
++    }
++    float max_bias = 0.0f;
++    float logit_softcap = 0.0f;
++    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
++    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
++    return max_bias == 0.0f && logit_softcap == 0.0f && capability_ok(device);
++}
++
++static void run(ggml_backend_sycl_context &ctx, ggml_tensor *dst) {
++    const ggml_tensor *Q = dst->src[0];
++    const ggml_tensor *K = dst->src[1];
++    const ggml_tensor *V = dst->src[2];
++    const ggml_tensor *mask = dst->src[3];
++    const int nkv = int(K->ne[1]);
++    const int hkv = int(K->ne[2]);
++    const int hq = int(Q->ne[2]);
++    const int active_splits = (nkv + SPLIT_KEYS - 1) / SPLIT_KEYS;
++    // [B70-FA-XMX-HARDENING v1] Tail-Vertrag: Score- und PV-Kacheln sind 16 Keys breit; der Kernel setzt
++    // nkv % 16 == 0 voraus (supported() verlangt heute nkv % 64 == 0) und laedt nie Keys >= nkv.
++    GGML_ASSERT(nkv % 16 == 0 && nkv > 0);
++    static const int debug_finite = ggml_sycl_get_env("GGML_SYCL_FA_XMX_D256_DEBUG_FINITE", 0);
++    float scale = 1.0f;
++    memcpy(&scale, (const float *) dst->op_params, sizeof(float));
++
++    dpct::queue_ptr stream = ctx.stream();
++    ggml_sycl_pool_alloc<half> qpad_hi(ctx.pool(), size_t(hkv) * QPAD * D);
++    ggml_sycl_pool_alloc<half> qpad_lo(ctx.pool(), size_t(hkv) * QPAD * D);
++    ggml_sycl_pool_alloc<float> partial(ctx.pool(), size_t(hq) * active_splits * D);
++    ggml_sycl_pool_alloc<sycl::float2> meta(ctx.pool(), size_t(hq) * active_splits);
++    ggml_sycl_pool_alloc<uint32_t> debug_counts(ctx.pool(), 6);
++    half *qpad_hi_ptr = qpad_hi.get();
++    half *qpad_lo_ptr = qpad_lo.get();
++    float *partial_ptr = partial.get();
++    sycl::float2 *meta_ptr = meta.get();
++    uint32_t *debug_ptr = debug_counts.get();
++    stream->memset(debug_ptr, 0, 6 * sizeof(uint32_t));
++
++    const char *qdata = (const char *) Q->data;
++    const size_t qnb2 = Q->nb[2];
++    const size_t qcount = size_t(hkv) * QPAD * D;
++    stream->parallel_for<PrepareQ>(sycl::range<1>(qcount), [=](sycl::id<1> id) {
++        size_t index = id[0];
++        const int d = int(index % D);
++        index /= D;
++        const int qr = int(index % QPAD);
++        const int kvh = int(index / QPAD);
++        float value = 0.0f;
++        if (qr < GQA) {
++            value = *(const float *)(qdata + size_t(kvh * GQA + qr) * qnb2 + d * sizeof(float));
++        }
++        const half hi = half(value);
++        qpad_hi_ptr[id[0]] = hi;
++        qpad_lo_ptr[id[0]] = half(value - float(hi));
++    });
++    if (debug_finite == 1) {
++        stream->parallel_for<DebugQ>(sycl::range<1>(qcount), [=](sycl::id<1> id) {
++            using atomic_u32 = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
++                                                sycl::memory_scope::device,
++                                                sycl::access::address_space::global_space>;
++            if (!sycl::isfinite(float(qpad_hi_ptr[id[0]]))) atomic_u32(debug_ptr[0]).fetch_add(1);
++            if (!sycl::isfinite(float(qpad_lo_ptr[id[0]]))) atomic_u32(debug_ptr[1]).fetch_add(1);
++        });
++    }
++
++    const char *kdata = (const char *) K->data;
++    const char *vdata = (const char *) V->data;
++    const char *mdata = (const char *) mask->data;
++    const size_t knb1 = K->nb[1];
++    const size_t knb2 = K->nb[2];
++    const size_t vnb1 = V->nb[1];
++    const size_t vnb2 = V->nb[2];
++    const int groups = hkv * active_splits;
++
++    stream->submit([&](sycl::handler &handler) {
++        sycl::local_accessor<float, 1> tile_c(sycl::range<1>(XNSG * CSTRIDE), handler);
++        sycl::local_accessor<float, 1> weights(sycl::range<1>(GQA * BLOCK_KEYS), handler);
++        sycl::local_accessor<half, 1> pv_a(sycl::range<1>(QPAD * 16), handler);
++        sycl::local_accessor<float, 1> pv_out(sycl::range<1>(QPAD * D), handler);
++        handler.parallel_for<Fused>(
++            sycl::nd_range<1>(size_t(groups * WG), size_t(WG)),
++            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(XSG)]] {
++                const int group = int(item.get_group(0));
++                const int split = group % active_splits;
++                const int kvh = group / active_splits;
++                const int begin = split * SPLIT_KEYS;
++                const int end = sycl::min(nkv, begin + SPLIT_KEYS);
++                const int tid = int(item.get_local_id(0));
++                const auto workgroup = item.get_group();
++                const auto subgroup = item.get_sub_group();
++                const int lane = int(subgroup.get_local_id()[0]);
++                const int sgid = int(subgroup.get_group_id()[0]);
++                const half *qbase_hi = qpad_hi_ptr + size_t(kvh) * QPAD * D;
++                const half *qbase_lo = qpad_lo_ptr + size_t(kvh) * QPAD * D;
++                float maxima[GQA];
++                float sums[GQA] = {};
++                float numerators[GQA] = {};
++                #pragma unroll
++                for (int qr = 0; qr < GQA; ++qr) maxima[qr] = -FLT_MAX;
++
++                for (int block0 = begin; block0 < end; block0 += BLOCK_KEYS) {
++                    const int block_count = sycl::min(BLOCK_KEYS, end - block0);
++                    if (sgid < XNSG && block0 + sgid * 16 < end) {  // [B70-FA-XMX-HARDENING v1] keine Kachel ab end
++                        const int key0 = block0 + sgid * 16;
++                        const half *kbase = (const half *)(kdata + size_t(key0) * knb1 +
++                                                          size_t(kvh) * knb2);
++                        auto cptr = tile_c.template get_multi_ptr<sycl::access::decorated::no>() +
++                                    sgid * CSTRIDE;
++                        jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 16, 16> acc;
++                        jm::joint_matrix_fill(subgroup, acc, 0.0f);
++                        jm::joint_matrix<sycl::sub_group, half, jm::use::a, 16, 16,
++                                         jm::layout::row_major> a;
++                        jm::joint_matrix<sycl::sub_group, half, jm::use::b, 16, 16,
++                                         jm::layout::col_major> b;
++                        #pragma unroll 4
++                        for (int kd = 0; kd < D; kd += 16) {
++                            jm::joint_matrix_load(
++                                subgroup, a,
++                                sycl::address_space_cast<sycl::access::address_space::global_space,
++                                                         sycl::access::decorated::no>(qbase_hi + kd), D);
++                            jm::joint_matrix_load(
++                                subgroup, b,
++                                sycl::address_space_cast<sycl::access::address_space::global_space,
++                                                         sycl::access::decorated::no>(kbase + kd),
++                                int(knb1 / sizeof(half)));
++                            jm::joint_matrix_mad(subgroup, acc, a, b, acc);
++                            jm::joint_matrix_load(
++                                subgroup, a,
++                                sycl::address_space_cast<sycl::access::address_space::global_space,
++                                                         sycl::access::decorated::no>(qbase_lo + kd), D);
++                            jm::joint_matrix_mad(subgroup, acc, a, b, acc);
++                        }
++                        jm::joint_matrix_store(subgroup, acc, cptr, 16, jm::layout::row_major);
++                    }
++                    item.barrier(sycl::access::fence_space::local_space);
++
++                    float block_max[GQA];
++                    #pragma unroll
++                    for (int qr = 0; qr < GQA; ++qr) block_max[qr] = -FLT_MAX;
++                    if (tid < block_count) {
++                        const int tile = tid / 16;
++                        const int kc = tid % 16;
++                        const int key = block0 + tid;
++                        const float mask_value = float(*(const half *)(mdata + size_t(key) * sizeof(half)));
++                        const bool masked = !sycl::isfinite(mask_value) || mask_value <= -1.0e4f;
++                        if (!masked) {
++                            #pragma unroll
++                            for (int qr = 0; qr < GQA; ++qr) {
++                                block_max[qr] = tile_c[tile * CSTRIDE + qr * 16 + kc] * scale + mask_value;
++                            }
++                        }
++                    }
++                    #pragma unroll
++                    for (int qr = 0; qr < GQA; ++qr) {
++                        block_max[qr] = sycl::reduce_over_group(workgroup, block_max[qr],
++                                                                sycl::maximum<float>());
++                        const float new_max = sycl::fmax(maxima[qr], block_max[qr]);
++                        const float old_scale = maxima[qr] <= -FLT_MAX / 2.0f
++                                              ? 0.0f : sycl::native::exp(maxima[qr] - new_max);
++                        numerators[qr] *= old_scale;
++                        sums[qr] *= old_scale;
++                        maxima[qr] = new_max;
++                    }
++
++                    float block_sums[GQA] = {};
++                    if (tid < BLOCK_KEYS) {
++                        if (tid < block_count) {
++                            const int tile = tid / 16;
++                            const int kc = tid % 16;
++                            const int key = block0 + tid;
++                            const float mask_value = float(*(const half *)(mdata + size_t(key) * sizeof(half)));
++                            const bool masked = !sycl::isfinite(mask_value) || mask_value <= -1.0e4f;
++                            #pragma unroll
++                            for (int qr = 0; qr < GQA; ++qr) {
++                                float weight = 0.0f;
++                                if (!masked) {
++                                    const float value = tile_c[tile * CSTRIDE + qr * 16 + kc] * scale + mask_value;
++                                    weight = sycl::native::exp(value - maxima[qr]);
++                                }
++                                weights[qr * BLOCK_KEYS + tid] = weight;
++                                block_sums[qr] = weight;
++                            }
++                        } else {
++                            #pragma unroll
++                            for (int qr = 0; qr < GQA; ++qr) weights[qr * BLOCK_KEYS + tid] = 0.0f;
++                        }
++                    }
++                    #pragma unroll
++                    for (int qr = 0; qr < GQA; ++qr) {
++                        block_sums[qr] = sycl::reduce_over_group(workgroup, block_sums[qr],
++                                                                 sycl::plus<float>());
++                        sums[qr] += block_sums[qr];
++                    }
++                    item.barrier(sycl::access::fence_space::local_space);
++
++                    jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 16, 16> pv_acc;
++                    jm::joint_matrix_fill(subgroup, pv_acc, 0.0f);
++                    #pragma unroll 4
++                    for (int key_tile = 0; key_tile < BLOCK_KEYS; key_tile += 16) {
++                        const int arow = tid / 16;
++                        const int acol = tid % 16;
++                        pv_a[tid] = arow < GQA
++                                  ? half(weights[arow * BLOCK_KEYS + key_tile + acol])
++                                  : half(0.0f);
++                        item.barrier(sycl::access::fence_space::local_space);
++
++                        const int key0 = block0 + key_tile;
++                        if (key0 < end) {  // [B70-FA-XMX-HARDENING v1] V-Kachel nur unterhalb von end (uniform)
++                            const half *vbase = (const half *)(vdata + size_t(key0) * vnb1 +
++                                                               size_t(kvh) * vnb2) + sgid * 16;
++                            jm::joint_matrix<sycl::sub_group, half, jm::use::a, 16, 16,
++                                             jm::layout::row_major> pa;
++                            jm::joint_matrix<sycl::sub_group, half, jm::use::b, 16, 16,
++                                             jm::layout::row_major> vb;
++                            jm::joint_matrix_load(
++                                subgroup, pa,
++                                pv_a.template get_multi_ptr<sycl::access::decorated::no>(), 16);
++                            jm::joint_matrix_load(
++                                subgroup, vb,
++                                sycl::address_space_cast<sycl::access::address_space::global_space,
++                                                         sycl::access::decorated::no>(vbase),
++                                int(vnb1 / sizeof(half)));
++                            jm::joint_matrix_mad(subgroup, pv_acc, pa, vb, pv_acc);
++                        }
++                        item.barrier(sycl::access::fence_space::local_space);
++                    }
++
++                    jm::joint_matrix_store(
++                        subgroup, pv_acc,
++                        pv_out.template get_multi_ptr<sycl::access::decorated::no>() + sgid * 16,
++                        D, jm::layout::row_major);
++                    item.barrier(sycl::access::fence_space::local_space);
++                    #pragma unroll
++                    for (int qr = 0; qr < GQA; ++qr) {
++                        numerators[qr] += pv_out[qr * D + tid];
++                    }
++                    item.barrier(sycl::access::fence_space::local_space);
++                }
++
++                #pragma unroll
++                for (int qr = 0; qr < GQA; ++qr) {
++                    const int qh_index = kvh * GQA + qr;
++                    partial_ptr[(size_t(qh_index) * active_splits + split) * D + tid] = numerators[qr];
++                    if (tid == 0) {
++                        meta_ptr[size_t(qh_index) * active_splits + split] =
++                            sycl::float2(maxima[qr], sums[qr]);
++                    }
++                }
++            });
++    });
++
++    if (debug_finite == 1) {
++        const size_t meta_count = size_t(hq) * active_splits;
++        const size_t partial_count = size_t(hq) * active_splits * D;
++        const size_t total = std::max(meta_count, partial_count);
++        stream->parallel_for<DebugIntermediate>(sycl::range<1>(total), [=](sycl::id<1> id) {
++            using atomic_u32 = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
++                                                sycl::memory_scope::device,
++                                                sycl::access::address_space::global_space>;
++            const size_t index = id[0];
++            if (index < meta_count) {
++                const sycl::float2 value = meta_ptr[index];
++                if (!sycl::isfinite(value.x()) || !sycl::isfinite(value.y())) {
++                    atomic_u32(debug_ptr[3]).fetch_add(1);
++                }
++            }
++            if (index < partial_count && !sycl::isfinite(partial_ptr[index])) {
++                atomic_u32(debug_ptr[4]).fetch_add(1);
++            }
++        });
++    }
++
++    char *ddata = (char *) dst->data;
++    const size_t dnb1 = dst->nb[1];
++    stream->submit([&](sycl::handler &handler) {
++        sycl::local_accessor<sycl::float2, 1> local_meta(sycl::range<1>(MAX_SPLITS), handler);
++        handler.parallel_for<Combine>(
++            sycl::nd_range<1>(size_t(hq * WG), size_t(WG)),
++            [=](sycl::nd_item<1> item) {
++                const int qh_index = int(item.get_group(0));
++                const int d = int(item.get_local_id(0));
++                if (d < active_splits) {
++                    local_meta[d] = meta_ptr[size_t(qh_index) * active_splits + d];
++                }
++                item.barrier(sycl::access::fence_space::local_space);
++                float global_max = local_meta[0].x();
++                for (int split = 1; split < active_splits; ++split) {
++                    global_max = sycl::fmax(global_max, local_meta[split].x());
++                }
++                float numerator = 0.0f;
++                float denominator = 0.0f;
++                for (int split = 0; split < active_splits; ++split) {
++                    const float factor = sycl::native::exp(local_meta[split].x() - global_max);
++                    numerator += factor * partial_ptr[(size_t(qh_index) * active_splits + split) * D + d];
++                    denominator += factor * local_meta[split].y();
++                }
++                // [B70-FA-XMX-HARDENING v1] Nennernull-Fallback: vollstaendig maskierter Aufruf liefert 0 statt NaN
++                *(float *)(ddata + size_t(qh_index) * dnb1 + d * sizeof(float)) =
++                    denominator == 0.0f ? 0.0f : numerator / denominator;  // v1.1: NaN bleibt sichtbar
++            });
++    });
++
++    if (debug_finite == 1) {
++        const size_t dst_count = size_t(hq) * D;
++        stream->parallel_for<DebugDst>(sycl::range<1>(dst_count), [=](sycl::id<1> id) {
++            using atomic_u32 = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
++                                                sycl::memory_scope::device,
++                                                sycl::access::address_space::global_space>;
++            const int qh_index = int(id[0] / D);
++            const int d = int(id[0] % D);
++            const float value = *(const float *)(ddata + size_t(qh_index) * dnb1 + d * sizeof(float));
++            if (!sycl::isfinite(value)) atomic_u32(debug_ptr[5]).fetch_add(1);
++        });
++        std::array<uint32_t, 6> host_counts{};
++        stream->memcpy(host_counts.data(), debug_ptr, host_counts.size() * sizeof(uint32_t)).wait();
++        static std::atomic<uint64_t> debug_call{0};
++        const uint64_t call = debug_call.fetch_add(1, std::memory_order_relaxed);
++        if (call < 4 || std::any_of(host_counts.begin(), host_counts.end(), [](uint32_t value) { return value != 0; })) {
++            GGML_LOG_INFO("[FA-XMX-D256-GQA8 finite] call=%llu q_hi=%u q_lo=%u scores=%u meta=%u partial=%u dst=%u nkv=%d\n",
++                          (unsigned long long) call, host_counts[0], host_counts[1], host_counts[2],
++                          host_counts[3], host_counts[4], host_counts[5], nkv);
++        }
++    }
++
++    static bool logged = false;
++    if (!logged) {
++        GGML_LOG_INFO("[FA-XMX-D256-GQA8] active: fused_online=1 pv_dpas=1 direct_b=1 dual_half_q=1 mask_safe=2 tail_safe=1 hardening=1 finite_debug=%d nkv=%d q_heads=%d kv_heads=%d gqa=%d splits=%d split_keys=%d score_bytes=0\n",
++                      debug_finite, nkv, hq, hkv, GQA, active_splits, SPLIT_KEYS);
++        logged = true;
++    }
++}
++} // namespace b70_fa_xmx_gqa8
+diff --git a/ggml/src/ggml-sycl/fattn-xmx-d256.hpp b/ggml/src/ggml-sycl/fattn-xmx-d256.hpp
+new file mode 100644
+index 000000000..f400fd923
+--- /dev/null
++++ b/ggml/src/ggml-sycl/fattn-xmx-d256.hpp
+@@ -0,0 +1,465 @@
++#pragma once
++
++// [B70-FA-XMX-D256 v1, P3 S3] Single-token decode with head size 256 and GQA 6 (qwen38) on BMG: one fused DPAS kernel per
++// K/V head and 2048-key split (QK with Q as hi+lo half pair, online softmax, PV), then a combine kernel. P3 takes this file
++// from v19 (blob 89f02379) unchanged except for this comment and the bias/row-list check in supported() below.
++// Switches (read here, as in v19): GGML_SYCL_FA_XMX_D256 (default 0, the B70 container sets 1), GGML_SYCL_FA_XMX_D256_MIN_KV
++// (65536), GGML_SYCL_FA_XMX_D256_DEBUG_FINITE (0); route and AB diagnosis (GGML_SYCL_FA_XMX_D256_AB_DIAG) in fattn.cpp.
++
++#include <sycl/sycl.hpp>
++#include <sycl/ext/oneapi/matrix/matrix.hpp>
++
++#include "common.hpp"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cfloat>
++#include <mutex>
++
++namespace b70_fa_xmx {
++namespace jm = sycl::ext::oneapi::experimental::matrix;
++using half = sycl::half;
++
++constexpr int D = 256;
++constexpr int GQA = 6;
++constexpr int QPAD = 16;
++constexpr int SPLIT_KEYS = 2048;
++constexpr int MAX_SPLITS = 128;
++constexpr int XSG = 16;
++constexpr int XNSG = 4;
++constexpr int KPAIRS = D / 2;
++constexpr int KPAD = 17;
++constexpr int BSTRIDE = KPAIRS * KPAD;
++constexpr int CSTRIDE = QPAD * 16;
++constexpr int WG = 256;
++constexpr int BLOCK_KEYS = XNSG * 16;
++constexpr int PV_KPAIRS = 16 / 2;
++constexpr int PV_PAD = 17;
++constexpr int PV_BSTRIDE = PV_KPAIRS * PV_PAD;
++
++class PrepareQ;
++class Fused;
++class Combine;
++class DebugQ;
++class DebugIntermediate;
++class DebugDst;
++
++static bool capability_ok(int device) {
++    if (device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
++        return false;
++    }
++    static std::array<std::once_flag, GGML_SYCL_MAX_DEVICES> once;
++    static std::array<bool, GGML_SYCL_MAX_DEVICES> okay{};
++    std::call_once(once.at(device), [device]() {
++        try {
++            const auto &dev = dpct::get_device(device);
++            const auto subgroups = dev.get_info<sycl::info::device::sub_group_sizes>();
++            const auto combinations =
++                dev.get_info<sycl::ext::oneapi::experimental::info::device::matrix_combinations>();
++            const bool has_sg16 = std::find(subgroups.begin(), subgroups.end(), XSG) != subgroups.end();
++            const bool has_matrix = dev.has(sycl::aspect::ext_intel_matrix);
++            const bool has_fp16 = dev.has(sycl::aspect::fp16);
++            const bool has_shape = std::any_of(combinations.begin(), combinations.end(), [](const auto &c) {
++                using matrix_type = sycl::ext::oneapi::experimental::matrix::matrix_type;
++                return c.msize == 16 && c.nsize == 16 && c.ksize == 16 &&
++                       c.atype == matrix_type::fp16 && c.btype == matrix_type::fp16 &&
++                       c.ctype == matrix_type::fp32 && c.dtype == matrix_type::fp32;
++            });
++            const size_t local_mem = dev.get_info<sycl::info::device::local_mem_size>();
++            constexpr size_t required = XNSG * CSTRIDE * sizeof(float) +
++                                        GQA * BLOCK_KEYS * sizeof(float) +
++                                        QPAD * 16 * sizeof(half) +
++                                        QPAD * D * sizeof(float);
++            okay.at(device) = has_sg16 && has_matrix && has_fp16 && has_shape && local_mem >= required;
++            GGML_LOG_INFO("[FA-XMX-D256 capability] device=%d supported=%d sg16=%d matrix=%d fp16=%d "
++                          "shape=%d local_mem=%zu required=%zu\n",
++                          device, int(okay.at(device)), int(has_sg16), int(has_matrix), int(has_fp16),
++                          int(has_shape), local_mem, required);
++        } catch (const sycl::exception &error) {
++            okay.at(device) = false;
++            GGML_LOG_INFO("[FA-XMX-D256 capability] device=%d query failed (%s)\n", device, error.what());
++        }
++    });
++    return okay.at(device);
++}
++
++static bool supported(int device, const ggml_tensor *dst) {
++    static const int enabled = ggml_sycl_get_env("GGML_SYCL_FA_XMX_D256", 0);
++    static const int min_kv = ggml_sycl_get_env("GGML_SYCL_FA_XMX_D256_MIN_KV", 65536);
++    if (enabled != 1 || !dst || dst->op != GGML_OP_FLASH_ATTN_EXT) {
++        return false;
++    }
++    const ggml_tensor *Q = dst->src[0];
++    const ggml_tensor *K = dst->src[1];
++    const ggml_tensor *V = dst->src[2];
++    const ggml_tensor *mask = dst->src[3];
++    const ggml_tensor *sinks = dst->src[4];
++    if (!Q || !K || !V || !mask || sinks) {
++        return false;
++    }
++    // [B70-FA-XMX-D256 v1, P3 S3] b13537 attaches a bias table to FLASH_ATTN_EXT (src[6], ggml_flash_attn_ext_has_bias; indexed
++    // through src[7], ggml_flash_attn_ext_bias_is_indexed, SYCL TILE since #34061) and a K/V row list (src[5],
++    // ggml_flash_attn_ext_rows). This kernel reads neither, so it rejects both itself (as upstream's DPAS check does with
++    // has_bias), not only through supports_op; in v19 the Inkling head-mask block in fattn.cpp stood in front of this check.
++    if (ggml_flash_attn_ext_has_bias(dst) || dst->src[7] || dst->src[5]) {
++        return false;
++    }
++    const gpu_arch arch = ggml_sycl_info().devices[device].hw_info.arch;
++    if (arch != gpu_arch::intel_gpu_bmg_g21 && arch != gpu_arch::intel_gpu_bmg_g31) {
++        return false;
++    }
++    if (Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 ||
++        mask->type != GGML_TYPE_F16 || dst->type != GGML_TYPE_F32) {
++        return false;
++    }
++    if (Q->ne[0] != D || K->ne[0] != D || V->ne[0] != D || Q->ne[1] != 1 ||
++        Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 || K->ne[1] != V->ne[1] ||
++        K->ne[2] != V->ne[2] || K->ne[2] < 1 || Q->ne[2] != GQA * K->ne[2]) {
++        return false;
++    }
++    const int active_splits = (int(K->ne[1]) + SPLIT_KEYS - 1) / SPLIT_KEYS;
++    if (K->ne[1] < min_kv || K->ne[1] % BLOCK_KEYS != 0 || active_splits > MAX_SPLITS ||
++        mask->ne[0] < K->ne[1] ||
++        mask->ne[2] != 1 || mask->ne[3] != 1) {
++        return false;
++    }
++    // [B70-FA-XMX-HARDENING v1] Maskengate: der Kernel liest Maskenzeile 0 fuer die einzige Query-Zeile;
++    // die Zeile muss existieren und alle nkv Keys abdecken.
++    if (mask->ne[1] < Q->ne[1] || mask->nb[1] < size_t(K->ne[1]) * sizeof(half)) {
++        return false;
++    }
++    if (Q->nb[0] != sizeof(float) || K->nb[0] != sizeof(half) || V->nb[0] != sizeof(half) ||
++        mask->nb[0] != sizeof(half) || dst->nb[0] != sizeof(float)) {
++        return false;
++    }
++    float max_bias = 0.0f;
++    float logit_softcap = 0.0f;
++    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
++    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
++    return max_bias == 0.0f && logit_softcap == 0.0f && capability_ok(device);
++}
++
++static void run(ggml_backend_sycl_context &ctx, ggml_tensor *dst) {
++    const ggml_tensor *Q = dst->src[0];
++    const ggml_tensor *K = dst->src[1];
++    const ggml_tensor *V = dst->src[2];
++    const ggml_tensor *mask = dst->src[3];
++    const int nkv = int(K->ne[1]);
++    const int hkv = int(K->ne[2]);
++    const int hq = int(Q->ne[2]);
++    const int active_splits = (nkv + SPLIT_KEYS - 1) / SPLIT_KEYS;
++    // [B70-FA-XMX-HARDENING v1] Tail-Vertrag: Score- und PV-Kacheln sind 16 Keys breit; der Kernel setzt
++    // nkv % 16 == 0 voraus (supported() verlangt heute nkv % 64 == 0) und laedt nie Keys >= nkv.
++    GGML_ASSERT(nkv % 16 == 0 && nkv > 0);
++    static const int debug_finite = ggml_sycl_get_env("GGML_SYCL_FA_XMX_D256_DEBUG_FINITE", 0);
++    float scale = 1.0f;
++    memcpy(&scale, (const float *) dst->op_params, sizeof(float));
++
++    dpct::queue_ptr stream = ctx.stream();
++    ggml_sycl_pool_alloc<half> qpad_hi(ctx.pool(), size_t(hkv) * QPAD * D);
++    ggml_sycl_pool_alloc<half> qpad_lo(ctx.pool(), size_t(hkv) * QPAD * D);
++    ggml_sycl_pool_alloc<float> partial(ctx.pool(), size_t(hq) * active_splits * D);
++    ggml_sycl_pool_alloc<sycl::float2> meta(ctx.pool(), size_t(hq) * active_splits);
++    ggml_sycl_pool_alloc<uint32_t> debug_counts(ctx.pool(), 6);
++    half *qpad_hi_ptr = qpad_hi.get();
++    half *qpad_lo_ptr = qpad_lo.get();
++    float *partial_ptr = partial.get();
++    sycl::float2 *meta_ptr = meta.get();
++    uint32_t *debug_ptr = debug_counts.get();
++    stream->memset(debug_ptr, 0, 6 * sizeof(uint32_t));
++
++    const char *qdata = (const char *) Q->data;
++    const size_t qnb2 = Q->nb[2];
++    const size_t qcount = size_t(hkv) * QPAD * D;
++    stream->parallel_for<PrepareQ>(sycl::range<1>(qcount), [=](sycl::id<1> id) {
++        size_t index = id[0];
++        const int d = int(index % D);
++        index /= D;
++        const int qr = int(index % QPAD);
++        const int kvh = int(index / QPAD);
++        float value = 0.0f;
++        if (qr < GQA) {
++            value = *(const float *)(qdata + size_t(kvh * GQA + qr) * qnb2 + d * sizeof(float));
++        }
++        const half hi = half(value);
++        qpad_hi_ptr[id[0]] = hi;
++        qpad_lo_ptr[id[0]] = half(value - float(hi));
++    });
++    if (debug_finite == 1) {
++        stream->parallel_for<DebugQ>(sycl::range<1>(qcount), [=](sycl::id<1> id) {
++            using atomic_u32 = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
++                                                sycl::memory_scope::device,
++                                                sycl::access::address_space::global_space>;
++            if (!sycl::isfinite(float(qpad_hi_ptr[id[0]]))) atomic_u32(debug_ptr[0]).fetch_add(1);
++            if (!sycl::isfinite(float(qpad_lo_ptr[id[0]]))) atomic_u32(debug_ptr[1]).fetch_add(1);
++        });
++    }
++
++    const char *kdata = (const char *) K->data;
++    const char *vdata = (const char *) V->data;
++    const char *mdata = (const char *) mask->data;
++    const size_t knb1 = K->nb[1];
++    const size_t knb2 = K->nb[2];
++    const size_t vnb1 = V->nb[1];
++    const size_t vnb2 = V->nb[2];
++    const int groups = hkv * active_splits;
++
++    stream->submit([&](sycl::handler &handler) {
++        sycl::local_accessor<float, 1> tile_c(sycl::range<1>(XNSG * CSTRIDE), handler);
++        sycl::local_accessor<float, 1> weights(sycl::range<1>(GQA * BLOCK_KEYS), handler);
++        sycl::local_accessor<half, 1> pv_a(sycl::range<1>(QPAD * 16), handler);
++        sycl::local_accessor<float, 1> pv_out(sycl::range<1>(QPAD * D), handler);
++        handler.parallel_for<Fused>(
++            sycl::nd_range<1>(size_t(groups * WG), size_t(WG)),
++            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(XSG)]] {
++                const int group = int(item.get_group(0));
++                const int split = group % active_splits;
++                const int kvh = group / active_splits;
++                const int begin = split * SPLIT_KEYS;
++                const int end = sycl::min(nkv, begin + SPLIT_KEYS);
++                const int tid = int(item.get_local_id(0));
++                const auto workgroup = item.get_group();
++                const auto subgroup = item.get_sub_group();
++                const int lane = int(subgroup.get_local_id()[0]);
++                const int sgid = int(subgroup.get_group_id()[0]);
++                const half *qbase_hi = qpad_hi_ptr + size_t(kvh) * QPAD * D;
++                const half *qbase_lo = qpad_lo_ptr + size_t(kvh) * QPAD * D;
++                float maxima[GQA];
++                float sums[GQA] = {};
++                float numerators[GQA] = {};
++                #pragma unroll
++                for (int qr = 0; qr < GQA; ++qr) maxima[qr] = -FLT_MAX;
++
++                for (int block0 = begin; block0 < end; block0 += BLOCK_KEYS) {
++                    const int block_count = sycl::min(BLOCK_KEYS, end - block0);
++                    if (sgid < XNSG && block0 + sgid * 16 < end) {  // [B70-FA-XMX-HARDENING v1] keine Kachel ab end
++                        const int key0 = block0 + sgid * 16;
++                        const half *kbase = (const half *)(kdata + size_t(key0) * knb1 +
++                                                          size_t(kvh) * knb2);
++                        auto cptr = tile_c.template get_multi_ptr<sycl::access::decorated::no>() +
++                                    sgid * CSTRIDE;
++                        jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 16, 16> acc;
++                        jm::joint_matrix_fill(subgroup, acc, 0.0f);
++                        jm::joint_matrix<sycl::sub_group, half, jm::use::a, 16, 16,
++                                         jm::layout::row_major> a;
++                        jm::joint_matrix<sycl::sub_group, half, jm::use::b, 16, 16,
++                                         jm::layout::col_major> b;
++                        #pragma unroll 4
++                        for (int kd = 0; kd < D; kd += 16) {
++                            jm::joint_matrix_load(
++                                subgroup, a,
++                                sycl::address_space_cast<sycl::access::address_space::global_space,
++                                                         sycl::access::decorated::no>(qbase_hi + kd), D);
++                            jm::joint_matrix_load(
++                                subgroup, b,
++                                sycl::address_space_cast<sycl::access::address_space::global_space,
++                                                         sycl::access::decorated::no>(kbase + kd),
++                                int(knb1 / sizeof(half)));
++                            jm::joint_matrix_mad(subgroup, acc, a, b, acc);
++                            jm::joint_matrix_load(
++                                subgroup, a,
++                                sycl::address_space_cast<sycl::access::address_space::global_space,
++                                                         sycl::access::decorated::no>(qbase_lo + kd), D);
++                            jm::joint_matrix_mad(subgroup, acc, a, b, acc);
++                        }
++                        jm::joint_matrix_store(subgroup, acc, cptr, 16, jm::layout::row_major);
++                    }
++                    item.barrier(sycl::access::fence_space::local_space);
++
++                    float block_max[GQA];
++                    #pragma unroll
++                    for (int qr = 0; qr < GQA; ++qr) block_max[qr] = -FLT_MAX;
++                    if (tid < block_count) {
++                        const int tile = tid / 16;
++                        const int kc = tid % 16;
++                        const int key = block0 + tid;
++                        const float mask_value = float(*(const half *)(mdata + size_t(key) * sizeof(half)));
++                        const bool masked = !sycl::isfinite(mask_value) || mask_value <= -1.0e4f;
++                        if (!masked) {
++                            #pragma unroll
++                            for (int qr = 0; qr < GQA; ++qr) {
++                                block_max[qr] = tile_c[tile * CSTRIDE + qr * 16 + kc] * scale + mask_value;
++                            }
++                        }
++                    }
++                    #pragma unroll
++                    for (int qr = 0; qr < GQA; ++qr) {
++                        block_max[qr] = sycl::reduce_over_group(workgroup, block_max[qr],
++                                                                sycl::maximum<float>());
++                        const float new_max = sycl::fmax(maxima[qr], block_max[qr]);
++                        const float old_scale = maxima[qr] <= -FLT_MAX / 2.0f
++                                              ? 0.0f : sycl::native::exp(maxima[qr] - new_max);
++                        numerators[qr] *= old_scale;
++                        sums[qr] *= old_scale;
++                        maxima[qr] = new_max;
++                    }
++
++                    float block_sums[GQA] = {};
++                    if (tid < BLOCK_KEYS) {
++                        if (tid < block_count) {
++                            const int tile = tid / 16;
++                            const int kc = tid % 16;
++                            const int key = block0 + tid;
++                            const float mask_value = float(*(const half *)(mdata + size_t(key) * sizeof(half)));
++                            const bool masked = !sycl::isfinite(mask_value) || mask_value <= -1.0e4f;
++                            #pragma unroll
++                            for (int qr = 0; qr < GQA; ++qr) {
++                                float weight = 0.0f;
++                                if (!masked) {
++                                    const float value = tile_c[tile * CSTRIDE + qr * 16 + kc] * scale + mask_value;
++                                    weight = sycl::native::exp(value - maxima[qr]);
++                                }
++                                weights[qr * BLOCK_KEYS + tid] = weight;
++                                block_sums[qr] = weight;
++                            }
++                        } else {
++                            #pragma unroll
++                            for (int qr = 0; qr < GQA; ++qr) weights[qr * BLOCK_KEYS + tid] = 0.0f;
++                        }
++                    }
++                    #pragma unroll
++                    for (int qr = 0; qr < GQA; ++qr) {
++                        block_sums[qr] = sycl::reduce_over_group(workgroup, block_sums[qr],
++                                                                 sycl::plus<float>());
++                        sums[qr] += block_sums[qr];
++                    }
++                    item.barrier(sycl::access::fence_space::local_space);
++
++                    jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 16, 16> pv_acc;
++                    jm::joint_matrix_fill(subgroup, pv_acc, 0.0f);
++                    #pragma unroll 4
++                    for (int key_tile = 0; key_tile < BLOCK_KEYS; key_tile += 16) {
++                        const int arow = tid / 16;
++                        const int acol = tid % 16;
++                        pv_a[tid] = arow < GQA
++                                  ? half(weights[arow * BLOCK_KEYS + key_tile + acol])
++                                  : half(0.0f);
++                        item.barrier(sycl::access::fence_space::local_space);
++
++                        const int key0 = block0 + key_tile;
++                        if (key0 < end) {  // [B70-FA-XMX-HARDENING v1] V-Kachel nur unterhalb von end (uniform)
++                            const half *vbase = (const half *)(vdata + size_t(key0) * vnb1 +
++                                                               size_t(kvh) * vnb2) + sgid * 16;
++                            jm::joint_matrix<sycl::sub_group, half, jm::use::a, 16, 16,
++                                             jm::layout::row_major> pa;
++                            jm::joint_matrix<sycl::sub_group, half, jm::use::b, 16, 16,
++                                             jm::layout::row_major> vb;
++                            jm::joint_matrix_load(
++                                subgroup, pa,
++                                pv_a.template get_multi_ptr<sycl::access::decorated::no>(), 16);
++                            jm::joint_matrix_load(
++                                subgroup, vb,
++                                sycl::address_space_cast<sycl::access::address_space::global_space,
++                                                         sycl::access::decorated::no>(vbase),
++                                int(vnb1 / sizeof(half)));
++                            jm::joint_matrix_mad(subgroup, pv_acc, pa, vb, pv_acc);
++                        }
++                        item.barrier(sycl::access::fence_space::local_space);
++                    }
++
++                    jm::joint_matrix_store(
++                        subgroup, pv_acc,
++                        pv_out.template get_multi_ptr<sycl::access::decorated::no>() + sgid * 16,
++                        D, jm::layout::row_major);
++                    item.barrier(sycl::access::fence_space::local_space);
++                    #pragma unroll
++                    for (int qr = 0; qr < GQA; ++qr) {
++                        numerators[qr] += pv_out[qr * D + tid];
++                    }
++                    item.barrier(sycl::access::fence_space::local_space);
++                }
++
++                #pragma unroll
++                for (int qr = 0; qr < GQA; ++qr) {
++                    const int qh_index = kvh * GQA + qr;
++                    partial_ptr[(size_t(qh_index) * active_splits + split) * D + tid] = numerators[qr];
++                    if (tid == 0) {
++                        meta_ptr[size_t(qh_index) * active_splits + split] =
++                            sycl::float2(maxima[qr], sums[qr]);
++                    }
++                }
++            });
++    });
++
++    if (debug_finite == 1) {
++        const size_t meta_count = size_t(hq) * active_splits;
++        const size_t partial_count = size_t(hq) * active_splits * D;
++        const size_t total = std::max(meta_count, partial_count);
++        stream->parallel_for<DebugIntermediate>(sycl::range<1>(total), [=](sycl::id<1> id) {
++            using atomic_u32 = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
++                                                sycl::memory_scope::device,
++                                                sycl::access::address_space::global_space>;
++            const size_t index = id[0];
++            if (index < meta_count) {
++                const sycl::float2 value = meta_ptr[index];
++                if (!sycl::isfinite(value.x()) || !sycl::isfinite(value.y())) {
++                    atomic_u32(debug_ptr[3]).fetch_add(1);
++                }
++            }
++            if (index < partial_count && !sycl::isfinite(partial_ptr[index])) {
++                atomic_u32(debug_ptr[4]).fetch_add(1);
++            }
++        });
++    }
++
++    char *ddata = (char *) dst->data;
++    const size_t dnb1 = dst->nb[1];
++    stream->submit([&](sycl::handler &handler) {
++        sycl::local_accessor<sycl::float2, 1> local_meta(sycl::range<1>(MAX_SPLITS), handler);
++        handler.parallel_for<Combine>(
++            sycl::nd_range<1>(size_t(hq * WG), size_t(WG)),
++            [=](sycl::nd_item<1> item) {
++                const int qh_index = int(item.get_group(0));
++                const int d = int(item.get_local_id(0));
++                if (d < active_splits) {
++                    local_meta[d] = meta_ptr[size_t(qh_index) * active_splits + d];
++                }
++                item.barrier(sycl::access::fence_space::local_space);
++                float global_max = local_meta[0].x();
++                for (int split = 1; split < active_splits; ++split) {
++                    global_max = sycl::fmax(global_max, local_meta[split].x());
++                }
++                float numerator = 0.0f;
++                float denominator = 0.0f;
++                for (int split = 0; split < active_splits; ++split) {
++                    const float factor = sycl::native::exp(local_meta[split].x() - global_max);
++                    numerator += factor * partial_ptr[(size_t(qh_index) * active_splits + split) * D + d];
++                    denominator += factor * local_meta[split].y();
++                }
++                // [B70-FA-XMX-HARDENING v1] Nennernull-Fallback: vollstaendig maskierter Aufruf liefert 0 statt NaN
++                *(float *)(ddata + size_t(qh_index) * dnb1 + d * sizeof(float)) =
++                    denominator == 0.0f ? 0.0f : numerator / denominator;  // v1.1: NaN bleibt sichtbar
++            });
++    });
++
++    if (debug_finite == 1) {
++        const size_t dst_count = size_t(hq) * D;
++        stream->parallel_for<DebugDst>(sycl::range<1>(dst_count), [=](sycl::id<1> id) {
++            using atomic_u32 = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
++                                                sycl::memory_scope::device,
++                                                sycl::access::address_space::global_space>;
++            const int qh_index = int(id[0] / D);
++            const int d = int(id[0] % D);
++            const float value = *(const float *)(ddata + size_t(qh_index) * dnb1 + d * sizeof(float));
++            if (!sycl::isfinite(value)) atomic_u32(debug_ptr[5]).fetch_add(1);
++        });
++        std::array<uint32_t, 6> host_counts{};
++        stream->memcpy(host_counts.data(), debug_ptr, host_counts.size() * sizeof(uint32_t)).wait();
++        static std::atomic<uint64_t> debug_call{0};
++        const uint64_t call = debug_call.fetch_add(1, std::memory_order_relaxed);
++        if (call < 4 || std::any_of(host_counts.begin(), host_counts.end(), [](uint32_t value) { return value != 0; })) {
++            GGML_LOG_INFO("[FA-XMX-D256 finite] call=%llu q_hi=%u q_lo=%u scores=%u meta=%u partial=%u dst=%u nkv=%d\n",
++                          (unsigned long long) call, host_counts[0], host_counts[1], host_counts[2],
++                          host_counts[3], host_counts[4], host_counts[5], nkv);
++        }
++    }
++
++    static bool logged = false;
++    if (!logged) {
++        GGML_LOG_INFO("[FA-XMX-D256] active: fused_online=1 pv_dpas=1 direct_b=1 dual_half_q=1 mask_safe=2 tail_safe=1 hardening=1 finite_debug=%d nkv=%d q_heads=%d kv_heads=%d gqa=%d splits=%d split_keys=%d score_bytes=0\n",
++                      debug_finite, nkv, hq, hkv, GQA, active_splits, SPLIT_KEYS);
++        logged = true;
++    }
++}
++} // namespace b70_fa_xmx
+diff --git a/ggml/src/ggml-sycl/fattn.cpp b/ggml/src/ggml-sycl/fattn.cpp
+index b5a020530..3e41143ef 100644
+--- a/ggml/src/ggml-sycl/fattn.cpp
++++ b/ggml/src/ggml-sycl/fattn.cpp
+@@ -12,6 +12,9 @@
+ 
+ 
+ #include <sycl/sycl.hpp>
++#include <cmath>    // AB diagnosis below (std::sqrt, std::fabs, INFINITY)
++#include <cstdint>
++#include <vector>
+ #include "dpct/helper.hpp"
+ #include "common.hpp"
+ #include "fattn-common.hpp"
+@@ -21,6 +24,8 @@
+ #include "fattn-onednn.hpp"
+ #include "fattn-sparse.hpp"
+ #include "fattn-dpas.hpp"
++#include "fattn-xmx-d256.hpp"
++#include "fattn-xmx-d256-gqa8.hpp"
+ 
+ #define FATTN_VEC_CASE(D, type_K, type_V)                                                                        \
+     {                                                                                                            \
+@@ -100,6 +105,8 @@ enum best_fattn_kernel {
+     BEST_FATTN_KERNEL_VEC      = 100,
+     BEST_FATTN_KERNEL_DPAS     = 120, // q4_0 / q8_0 K/V decode on Xe2 XMX
+     BEST_FATTN_KERNEL_ONEDNN   = 150, // oneDNN SDPA: native F16 (PR #25222)
++    BEST_FATTN_KERNEL_XMX_D256      = 175, // BMG D=256 decode, GQA 6 (opt-in)
++    BEST_FATTN_KERNEL_XMX_D256_GQA8 = 176, // BMG D=256 decode, GQA 8 (opt-in)
+     BEST_FATTN_KERNEL_TILE     = 200,
+     BEST_FATTN_KERNEL_MKL      = 300,
+ };
+@@ -290,6 +297,18 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
+         return BEST_FATTN_KERNEL_NONE;
+     }
+ 
++    // single-token decode with head size 256, F16 K/V,
++    // GQA 8 (Ornith 1.5 35B) or 6 (Qwen3.8 27B), mask, no sinks/bias/ALiBi/softcap, GGML_SYCL_FA_XMX_D256_MIN_KV <= n_kv <= 262144 and
++    // n_kv % 64 == 0, BMG only. Upstream sends this call to VEC (#30606, below). Off unless GGML_SYCL_FA_XMX_D256=1 (code
++    // default 0 as in our previous build; we set 1). The checks live in supported() of the two headers; both come before
++    // DPAS (q4_0/q8_0 only, so no overlap), the indexed-bias TILE return and the oneDNN/VEC choice, as in our previous build.
++    if (b70_fa_xmx_gqa8::supported(device, dst)) {
++        return BEST_FATTN_KERNEL_XMX_D256_GQA8;
++    }
++    if (b70_fa_xmx::supported(device, dst)) {
++        return BEST_FATTN_KERNEL_XMX_D256;
++    }
++
+     // q4_0 / q8_0 K/V decode and small batches on Xe2: read the cache directly, no F16 copy of K and V
+     if (ggml_sycl_flash_attn_ext_dpas_supported(device, dst)) {
+         return BEST_FATTN_KERNEL_DPAS;
+@@ -381,6 +400,8 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
+         best_fattn_kernel k = ggml_sycl_get_best_fattn_kernel(ctx.device, dst);
+         if (k == BEST_FATTN_KERNEL_MKL)  kname = "MKL";
+         if (k == BEST_FATTN_KERNEL_ONEDNN)  kname = "ONEDNN";
++        if (k == BEST_FATTN_KERNEL_XMX_D256) kname = "XMX_D256";
++        if (k == BEST_FATTN_KERNEL_XMX_D256_GQA8) kname = "XMX_D256_GQA8";
+         if (k == BEST_FATTN_KERNEL_VEC)  kname = "VEC";
+         if (k == BEST_FATTN_KERNEL_DPAS) kname = "DPAS";
+         int64_t delta = 0;
+@@ -409,6 +430,76 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
+             ggml_sycl_flash_attn_ext_onednn(ctx, dst);
+ #endif
+             break;
++        case BEST_FATTN_KERNEL_XMX_D256:
++        case BEST_FATTN_KERNEL_XMX_D256_GQA8:
++            if (fk == BEST_FATTN_KERNEL_XMX_D256_GQA8) {
++                b70_fa_xmx_gqa8::run(ctx, dst);
++            } else {
++                b70_fa_xmx::run(ctx, dst);
++            }
++            {
++                // GGML_SYCL_FA_XMX_D256_AB_DIAG=1 (default 0, diagnosis only, blocking): for the
++                // first 4 calls, recompute the node with the VEC kernel and log the difference per head (as in our previous build)
++                static const int ab_diag = ggml_sycl_get_env("GGML_SYCL_FA_XMX_D256_AB_DIAG", 0);
++                static int ab_diag_calls = 0;
++                if (ab_diag == 1 && ab_diag_calls < 4) {
++                    const int D_diag = int(dst->ne[0]);
++                    const int H_diag = int(dst->ne[1]);
++                    const size_t stride = dst->nb[1];
++                    const size_t bytes = size_t(H_diag - 1) * stride + size_t(D_diag) * sizeof(float);
++                    std::vector<uint8_t> candidate(bytes);
++                    std::vector<uint8_t> reference(bytes);
++                    dpct::queue_ptr q = ctx.stream();
++                    q->memcpy(candidate.data(), dst->data, bytes).wait();
++                    ggml_sycl_flash_attn_ext_vec(ctx, dst);
++                    q->memcpy(reference.data(), dst->data, bytes).wait();
++
++                    double sum_sq = 0.0;
++                    float max_abs = 0.0f;
++                    int max_head = -1;
++                    int max_dim = -1;
++                    for (int h = 0; h < H_diag; ++h) {
++                        const float * cand = reinterpret_cast<const float *>(candidate.data() + size_t(h) * stride);
++                        const float * ref = reinterpret_cast<const float *>(reference.data() + size_t(h) * stride);
++                        for (int d = 0; d < D_diag; ++d) {
++                            const float diff = cand[d] - ref[d];
++                            sum_sq += double(diff) * double(diff);
++                            if (std::fabs(diff) > max_abs) {
++                                max_abs = std::fabs(diff);
++                                max_head = h;
++                                max_dim = d;
++                            }
++                        }
++                    }
++                    GGML_LOG_INFO("[FA-XMX-D256 AB] call=%d H=%d D=%d stride=%zu rms=%.9g max_abs=%.9g at=%d:%d\n",
++                                  ab_diag_calls, H_diag, D_diag, stride,
++                                  std::sqrt(sum_sq / double(H_diag * D_diag)), max_abs, max_head, max_dim);
++
++                    const int heads_to_log = std::min(H_diag, 8);
++                    for (int h = 0; h < heads_to_log; ++h) {
++                        const float * cand = reinterpret_cast<const float *>(candidate.data() + size_t(h) * stride);
++                        int best_ref = -1;
++                        double best_rms = INFINITY;
++                        for (int rh = 0; rh < H_diag; ++rh) {
++                            const float * ref = reinterpret_cast<const float *>(reference.data() + size_t(rh) * stride);
++                            double head_sq = 0.0;
++                            for (int d = 0; d < D_diag; ++d) {
++                                const double diff = double(cand[d]) - double(ref[d]);
++                                head_sq += diff * diff;
++                            }
++                            const double head_rms = std::sqrt(head_sq / double(D_diag));
++                            if (head_rms < best_rms) {
++                                best_rms = head_rms;
++                                best_ref = rh;
++                            }
++                        }
++                        GGML_LOG_INFO("[FA-XMX-D256 AB head] call=%d candidate=%d best_ref=%d rms=%.9g\n",
++                                      ab_diag_calls, h, best_ref, best_rms);
++                    }
++                    ++ab_diag_calls;
++                }
++            }
++            break;
+         case BEST_FATTN_KERNEL_TILE:
+             ggml_sycl_flash_attn_ext_tile(ctx, dst);
+             break;
+@@ -442,6 +533,8 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
+             const char * kname = "???";
+             best_fattn_kernel kb = ggml_sycl_get_best_fattn_kernel(ctx.device, dst);
+             if (kb == BEST_FATTN_KERNEL_ONEDNN) kname = "ONEDNN";
++            if (kb == BEST_FATTN_KERNEL_XMX_D256) kname = "XMX_D256";
++            if (kb == BEST_FATTN_KERNEL_XMX_D256_GQA8) kname = "XMX_D256_GQA8";
+             if (kb == BEST_FATTN_KERNEL_MKL) kname = "MKL";
+             if (kb == BEST_FATTN_KERNEL_TILE) kname = "TILE";
+             if (kb == BEST_FATTN_KERNEL_VEC) kname = "VEC";
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 8759ad04a..21b5e270e 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -697,6 +697,15 @@ static void ggml_check_sycl() try {
+         GGML_LOG_INFO("  GGML_SYCL_MM3D_ESIMD: %d\n", g_ggml_sycl_mm3d_esimd);
+         GGML_LOG_INFO("  GGML_SYCL_MM3D_THREADS: %d\n", g_ggml_sycl_mm3d_threads);
+         GGML_LOG_INFO("  GGML_SYCL_TOPK_BIAS: %d\n", g_ggml_sycl_topk_bias);
++        // the XMX-D256 kernels read these themselves (static locals in fattn-xmx-d256*.hpp and fattn.cpp,
++        // unchanged from our previous build); same names and defaults here, for the start log only
++        GGML_LOG_INFO("  GGML_SYCL_FA_XMX_D256: %d\n", ggml_sycl_get_env("GGML_SYCL_FA_XMX_D256", 0));
++        GGML_LOG_INFO("  GGML_SYCL_FA_XMX_D256_MIN_KV: %d\n",
++                      ggml_sycl_get_env("GGML_SYCL_FA_XMX_D256_MIN_KV", 65536));
++        GGML_LOG_INFO("  GGML_SYCL_FA_XMX_D256_AB_DIAG: %d\n",
++                      ggml_sycl_get_env("GGML_SYCL_FA_XMX_D256_AB_DIAG", 0));
++        GGML_LOG_INFO("  GGML_SYCL_FA_XMX_D256_DEBUG_FINITE: %d\n",
++                      ggml_sycl_get_env("GGML_SYCL_FA_XMX_D256_DEBUG_FINITE", 0));
+ 
+ /* NOT REMOVE, keep it for next optimize for XMX.
+ #if defined(GGML_SYCL_SUPPORT_XMX) && !defined(GGML_SYCL_FORCE_MMQ)
+diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
+index 0fb078f23..ce8292979 100644
+--- a/tests/test-backend-ops/attention.cpp
++++ b/tests/test-backend-ops/attention.cpp
+@@ -2051,12 +2051,58 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, 512, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
+ 
+     // GLM-4.7 Flash decode through the zero-copy MKL route: 20 Q heads on one K head, V a view of K,
+-    // 1..4 query tokens from GGML_SYCL_MLA_DECODE_MIN_KV = 256 on (255 and 5 tokens: outside the route, for comparison)
+-    for (int64_t kv : {255, 256, 4096, 16384, 65536}) {
++    // 1..4 query tokens from GGML_SYCL_MLA_DECODE_MIN_KV = 256 on (248 and 5 tokens: outside the route, for comparison)
++    // 248 instead of 255 below the threshold: the F16 mask row of 255 cells is 510 bytes, not a multiple
++    // of 16, so upstream's TILE-576 declines it (gqa_opt_applies) and supports_op skipped those cases; 248 cells (496 bytes) run on
++    // TILE, so the comparison under the threshold really takes place.
++    for (int64_t kv : {248, 256, 4096, 16384, 65536}) {
+         for (int nb : {1, 2, 4, 5}) {
+             test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
+         }
+     }
++    // 257 cells: a mask row of 514 bytes, which upstream does not support for this shape at all; the
++    // route takes it (as in our previous build: it does not check the mask alignment, the MKL kernel reads the mask element by element)
++    for (int nb : {1, 4}) {
++        test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, 257, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
++    }
++
++    // single-token decode with head size 256 on the XMX kernels (BMG, only with GGML_SYCL_FA_XMX_D256=1):
++    // GQA 6 (Qwen3.8 27B: 24 Q heads on 4 K/V heads) and GQA 8 (Ornith 1.5 35B: 16 on 2), mask, F16 K/V as views of a larger cache.
++    // 65536..262144 cells take the kernels with the default GGML_SYCL_FA_XMX_D256_MIN_KV = 65536 (262144 = 128 splits of 2048 keys,
++    // the largest allowed); 1024/4096/16384 take them only with GGML_SYCL_FA_XMX_D256_MIN_KV=256 (else VEC, as upstream), for a quick run.
++    for (int64_t kv : {1024, 4096, 16384, 65536, 86016, 131072, 262144}) {
++        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
++        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
++    }
++    // mask padded to 32 rows as llama.cpp allocates it, only row 0 belongs to the query
++    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 86016, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 1, true));
++    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 86016, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 1, true));
++    // the K/V layout of llama.cpp: get_k/get_v return [D, n_head_kv, n_kv] views of the cache and
++    // llama-graph permutes them (0, 2, 1, 3), so K->nb[1] = n_head_kv*D*2 (Qwen3.8 27B 2048 bytes, Ornith 1.5 35B 1024) and K->nb[2] = D*2; Q is
++    // permuted the same way. The kernels load their tiles with exactly these strides (knb1/knb2, vnb1/vnb2, qnb2); the cases above
++    // only have one contiguous block per head. 4096 takes the kernels only with GGML_SYCL_FA_XMX_D256_MIN_KV=256; the last case of
++    // each GQA also pads the mask to 32 rows, as llama.cpp allocates it.
++    for (int64_t nh : {4, 2}) {
++        const int64_t gqa = nh == 4 ? 6 : 8;
++        for (int64_t kv : {4096, 65536, 86016}) {
++            test_cases.emplace_back(new test_flash_attn_ext(256, 256, nh, {gqa, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
++        }
++        test_cases.emplace_back(new test_flash_attn_ext(256, 256, nh, {gqa, 1}, 86016, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false, false, 0, 0, 1, true));
++    }
++    // counter-checks that must not take the XMX kernels (FA-DISP/AB logs): n_kv not a multiple of 64 (65568 = 65536 + 32), sinks,
++    // q8_0 K/V (DPAS), GQA 4 (16 Q heads on 4) and two query tokens
++    for (int64_t nh : {4, 2}) {
++        const int64_t gqa = nh == 4 ? 6 : 8;
++        test_cases.emplace_back(new test_flash_attn_ext(256, 256, nh, {gqa, 1}, 65568, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16));
++        test_cases.emplace_back(new test_flash_attn_ext(256, 256, nh, {gqa, 1}, 65536, 1, true, true,  0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16));
++        test_cases.emplace_back(new test_flash_attn_ext(256, 256, nh, {gqa, 1}, 65536, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
++    }
++    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {4, 1}, 65536, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
++    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 65536, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
++    // counter-check above the split limit: 262208 = 262144 + 64 cells are 129 splits of 2048 keys, one more
++    // than local_meta[MAX_SPLITS] of the combine kernel holds; supported() must decline (active_splits > MAX_SPLITS), VEC computes.
++    // GQA 8 in the llama.cpp layout without the doubled cache view, to keep K and V at about 256 MiB each.
++    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 262208, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
+ 
+     // FLASH_ATTN_EXT decode with more q heads per kv head than one workgroup's rows (MLA with 128 heads; large GQA)
+     for (int kv : { 113, 512, 4096 }) {
+@@ -2199,6 +2245,13 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+         }
+     }
+ 
++    // D=256 single-token decode at 64K/84K/128K context, GQA 6 (Qwen3.8 27B) and GQA 8 (Ornith 1.5 35B):
++    // XMX kernels with GGML_SYCL_FA_XMX_D256=1, VEC (upstream #30606) with 0
++    for (int64_t kv : {65536, 86016, 131072}) {
++        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
++        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
++    }
++
+     // Sparse flash attention (n_kv_max hint) decode across KV depths.
+     // Shapes: 576/512 DeepSeek MLA, 512/512 DeepSeek-V4/GLM-5.2, 256/256 gqa12 Qwen QSA.
+     for (int64_t kv : {4096, 16384, 32768}) {

@@ -1,0 +1,256 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LyriC-spec <53334051+LyriC-spec@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:53:52 +0100
+Subject: [PATCH 4/4] sycl : supports_op follows the asserts of the kernels,
+ smaller shape fixes
+
+Inputs that a kernel would abort on now run on the CPU instead: ARGSORT, COUNT_EQUAL,
+POOL_1D/2D, DIAG, SSM_CONV, CONV_2D, CONV_TRANSPOSE_1D/2D, IM2COL_3D, UPSCALE,
+TIMESTEP_EMBEDDING. Also fixes TIMESTEP_EMBEDDING with an odd dim, SSM_CONV with
+padded sequences and PAD_REFLECT_1D above 2^31 work items.
+
+Assisted-by: Claude Code
+---
+ ggml/src/ggml-sycl/ggml-sycl.cpp      | 37 ++++++++++++-----
+ ggml/src/ggml-sycl/pad_reflect_1d.cpp | 60 +++++++++++++++------------
+ ggml/src/ggml-sycl/ssm_conv.cpp       |  2 +-
+ ggml/src/ggml-sycl/tsembd.cpp         |  4 +-
+ 4 files changed, 64 insertions(+), 39 deletions(-)
+
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 0702e94eb..2c746e492 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -7786,11 +7786,15 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+                 ggml_type src0_type = op->src[0]->type;
+                 ggml_type src1_type = op->src[1]->type;
+                 if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_F32) {
+-                    return true;
++                    return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
+                 }
+                 return false;
+             }
+         case GGML_OP_CONV_2D:
++            if ((op->src[0]->type != GGML_TYPE_F32 && op->src[0]->type != GGML_TYPE_F16) ||
++                op->src[1]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
++                return false;
++            }
+             // WHCN: contiguous [KW,KH,IC,OC] kernel and [W,H,C,N] input
+             // CWHN: channel-fastest input (C fastest) and kernel with OC fastest
+             return (ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1])) ||
+@@ -7814,7 +7818,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+                    input->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && (whcn || cwhn);
+         }
+         case GGML_OP_CONV_TRANSPOSE_2D:
+-            return true;
++            return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) &&
++                   op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
++                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
+         case GGML_OP_UNARY:
+             switch (ggml_get_unary_op(op)) {
+                 case GGML_UNARY_OP_SGN:
+@@ -7952,7 +7958,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+                return (op->type == GGML_TYPE_F32) &&
+                       (op->src[0] && op->src[1]) &&
+                       (op->src[0]->type == GGML_TYPE_F32) &&
+-                      (op->src[1]->type == GGML_TYPE_F32);
++                      (op->src[1]->type == GGML_TYPE_F32) &&
++                      ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op);
+ 
+         case GGML_OP_SET_ROWS:
+             {
+@@ -8107,15 +8114,18 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+         case GGML_OP_ADD:
+         case GGML_OP_ADD_ID:
+         case GGML_OP_SUB:
+-        case GGML_OP_COUNT_EQUAL:
+         case GGML_OP_MUL:
+         case GGML_OP_DIV:
+         case GGML_OP_REPEAT:
+             return true;
+         case GGML_OP_ARGMAX:
+             return op->src[0]->type == GGML_TYPE_F32;
++        case GGML_OP_COUNT_EQUAL:
++            return op->src[0]->type == GGML_TYPE_I32 && op->src[1]->type == GGML_TYPE_I32 &&
++                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
+         case GGML_OP_PAD_REFLECT_1D:
+-            return ggml_is_contiguous(op->src[0]) && op-> type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32;
++            return ggml_is_contiguous(op->src[0]) && op-> type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
++                   op->ne[2] * op->ne[3] <= INT32_MAX / SYCL_PAD_REFLECT_1D_BLOCK_SIZE;
+         case GGML_OP_SQR:
+         case GGML_OP_SQRT:
+         case GGML_OP_SIN:
+@@ -8157,9 +8167,11 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+         case GGML_OP_ROPE_BACK:
+             return op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16;
+         case GGML_OP_IM2COL:
++            return true;
+         case GGML_OP_IM2COL_3D:
++            return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) && op->src[1]->type == GGML_TYPE_F32;
+         case GGML_OP_UPSCALE:
+-            return true;
++            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32;
+         case GGML_OP_COL2IM_1D:
+             return ggml_is_contiguous(op->src[0]) &&
+                    (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16
+@@ -8186,7 +8198,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+         case GGML_OP_MEAN:
+             return ggml_is_contiguous(op->src[0]);
+         case GGML_OP_ARGSORT:
+-            return true;
++            return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
+         case GGML_OP_TOP_K: {
+             const ggml_tensor * src0 = op->src[0];
+             const int k = op->ne[0];
+@@ -8206,6 +8218,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+             }
+         case GGML_OP_POOL_2D:
+         case GGML_OP_POOL_1D:
++            return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
+         case GGML_OP_ACC:
+             return true;
+         case GGML_OP_PAD:
+@@ -8213,8 +8226,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+                 return false;
+             }
+             return true;
+-        case GGML_OP_LEAKY_RELU:
+         case GGML_OP_TIMESTEP_EMBEDDING:
++            return op->src[0]->type == GGML_TYPE_F32;
++        case GGML_OP_LEAKY_RELU:
+         case GGML_OP_RWKV_WKV6:
+         case GGML_OP_RWKV_WKV7:
+         case GGML_OP_GATED_LINEAR_ATTN:
+@@ -8227,7 +8241,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+         case GGML_OP_SSM_CONV:
+             return op->type == GGML_TYPE_F32 &&
+                    op->src[0]->type == GGML_TYPE_F32 &&
+-                   op->src[1]->type == GGML_TYPE_F32;
++                   op->src[1]->type == GGML_TYPE_F32 &&
++                   op->src[0]->nb[0] == sizeof(float) && op->src[0]->nb[1] == op->src[0]->ne[0] * sizeof(float) &&
++                   ggml_is_contiguous(op->src[1]);
+         case GGML_OP_ROLL:
+             return op->type == GGML_TYPE_F32;
+         case GGML_OP_ARANGE:
+@@ -8244,8 +8260,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+         case GGML_OP_FILL:
+             return op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16;
+         case GGML_OP_CUMSUM:
+-        case GGML_OP_DIAG:
+             return op->src[0]->type == GGML_TYPE_F32;
++        case GGML_OP_DIAG:
++            return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
+         case GGML_OP_CROSS_ENTROPY_LOSS:
+             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
+         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
+diff --git a/ggml/src/ggml-sycl/pad_reflect_1d.cpp b/ggml/src/ggml-sycl/pad_reflect_1d.cpp
+index 85e993628..d2559a9c3 100644
+--- a/ggml/src/ggml-sycl/pad_reflect_1d.cpp
++++ b/ggml/src/ggml-sycl/pad_reflect_1d.cpp
+@@ -6,13 +6,13 @@ static void pad_reflect_1d_kernel_f32(
+     const int64_t ne03, const int64_t nb00, const int64_t nb01,
+     const int64_t nb02, const int64_t nb03, const int64_t nb0,
+     const int64_t nb1, const int64_t nb2, const int64_t nb3, const int p0,
+-    const int p1, sycl::nd_item<3> item_ct1) {
++    const int p1, const uint32_t block_offset, sycl::nd_item<3> item_ct1) {
+ 
+     const int64_t i3 = item_ct1.get_group(0);
+     const int64_t i2 = item_ct1.get_group(1);
+ 
+     const sycl::uint2 div_mod_packed =
+-        fast_div_modulo(item_ct1.get_group(2), ne01);
++        fast_div_modulo((uint32_t) item_ct1.get_group(2) + block_offset, ne01);
+     const int64_t tile1 = div_mod_packed.y();
+     const int64_t tile0 = div_mod_packed.x();
+     const int64_t i1 = tile1;
+@@ -71,30 +71,38 @@ void ggml_sycl_op_pad_reflect_1d(ggml_backend_sycl_context &ctx,
+ 
+     constexpr int64_t bx = SYCL_PAD_REFLECT_1D_BLOCK_SIZE;
+     const int64_t tiles0 = (ne0 + bx - 1) / bx;
+-    const dpct::dim3 grid_dims((unsigned)(ne01 * tiles0), (unsigned)ne02,
+-                               (unsigned)ne03);
++    const int64_t nblocks = ne01 * tiles0;
++    GGML_ASSERT(nblocks <= INT32_MAX);
++    // the global range must fit in int, so split it along i1 and i0
++    const int64_t max_blocks = std::max<int64_t>(1, INT32_MAX / (bx * ne02 * ne03));
+     const dpct::dim3 block_dims((unsigned)bx, 1, 1);
+ 
+-    stream->submit([&](sycl::handler &cgh) {
+-        auto src0_data_ct0 = src0->data;
+-        auto dst_data_ct1 = dst->data;
+-        auto src0_nb_ct7 = src0->nb[0];
+-        auto src0_nb_ct8 = src0->nb[1];
+-        auto src0_nb_ct9 = src0->nb[2];
+-        auto src0_nb_ct10 = src0->nb[3];
+-        auto dst_nb_ct11 = dst->nb[0];
+-        auto dst_nb_ct12 = dst->nb[1];
+-        auto dst_nb_ct13 = dst->nb[2];
+-        auto dst_nb_ct14 = dst->nb[3];
+-
+-        cgh.parallel_for(sycl::nd_range<3>(grid_dims * block_dims, block_dims),
+-                         [=](sycl::nd_item<3> item_ct1) {
+-                             pad_reflect_1d_kernel_f32(
+-                                 src0_data_ct0, dst_data_ct1, ne0, ne00,
+-                                 ne01_packed, ne02, ne03, src0_nb_ct7,
+-                                 src0_nb_ct8, src0_nb_ct9, src0_nb_ct10,
+-                                 dst_nb_ct11, dst_nb_ct12, dst_nb_ct13,
+-                                 dst_nb_ct14, p0, p1, item_ct1);
+-                         });
+-    });
++    for (int64_t offset = 0; offset < nblocks; offset += max_blocks) {
++        const dpct::dim3 grid_dims((unsigned)std::min(nblocks - offset, max_blocks),
++                                   (unsigned)ne02, (unsigned)ne03);
++        const uint32_t block_offset = (uint32_t)offset;
++
++        stream->submit([&](sycl::handler &cgh) {
++            auto src0_data_ct0 = src0->data;
++            auto dst_data_ct1 = dst->data;
++            auto src0_nb_ct7 = src0->nb[0];
++            auto src0_nb_ct8 = src0->nb[1];
++            auto src0_nb_ct9 = src0->nb[2];
++            auto src0_nb_ct10 = src0->nb[3];
++            auto dst_nb_ct11 = dst->nb[0];
++            auto dst_nb_ct12 = dst->nb[1];
++            auto dst_nb_ct13 = dst->nb[2];
++            auto dst_nb_ct14 = dst->nb[3];
++
++            cgh.parallel_for(sycl::nd_range<3>(grid_dims * block_dims, block_dims),
++                             [=](sycl::nd_item<3> item_ct1) {
++                                 pad_reflect_1d_kernel_f32(
++                                     src0_data_ct0, dst_data_ct1, ne0, ne00,
++                                     ne01_packed, ne02, ne03, src0_nb_ct7,
++                                     src0_nb_ct8, src0_nb_ct9, src0_nb_ct10,
++                                     dst_nb_ct11, dst_nb_ct12, dst_nb_ct13,
++                                     dst_nb_ct14, p0, p1, block_offset, item_ct1);
++                             });
++        });
++    }
+ }
+diff --git a/ggml/src/ggml-sycl/ssm_conv.cpp b/ggml/src/ggml-sycl/ssm_conv.cpp
+index 0b9bae93b..af8158584 100644
+--- a/ggml/src/ggml-sycl/ssm_conv.cpp
++++ b/ggml/src/ggml-sycl/ssm_conv.cpp
+@@ -306,7 +306,7 @@ inline void ggml_sycl_op_ssm_conv(ggml_backend_sycl_context & ctx, ggml_tensor *
+     GGML_ASSERT(src0->nb[1] == src0->ne[0] * sizeof(float));
+ 
+     const int src_stride_inner = ncs;
+-    const int src_stride_seq   = ncs * d_inner;
++    const int src_stride_seq   = src0->nb[2] / sizeof(float);
+     const int dst_stride_token = d_inner;
+     const int dst_stride_seq   = d_inner * n_t;
+ 
+diff --git a/ggml/src/ggml-sycl/tsembd.cpp b/ggml/src/ggml-sycl/tsembd.cpp
+index f2003794d..afcccdb34 100644
+--- a/ggml/src/ggml-sycl/tsembd.cpp
++++ b/ggml/src/ggml-sycl/tsembd.cpp
+@@ -41,8 +41,8 @@ static void timestep_embedding_f32(
+ static void timestep_embedding_f32_sycl(
+         const float * x, float * dst, const int ne00, const int nb1,
+         const int dim, const int max_period, const queue_ptr& stream) {
+-    // As the kernel returns when thread.idx is larger than dim/2, the half_ceil does not need to pad
+-    int half_ceil = dim / 2;
++    // round up, for an odd dim the kernel also writes the zero at 2 * (dim / 2)
++    int half_ceil = (dim + 1) / 2;
+     int num_blocks = (half_ceil + SYCL_TIMESTEP_EMBEDDING_BLOCK_SIZE - 1) / SYCL_TIMESTEP_EMBEDDING_BLOCK_SIZE;
+     sycl::range<3> block_dims(1, 1, SYCL_TIMESTEP_EMBEDDING_BLOCK_SIZE);
+     sycl::range<3> gridDim(1, ne00, num_blocks);

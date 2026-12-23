@@ -10,6 +10,11 @@ Two patches against llama-swap `v279`, applied in this order with `git apply`:
    without tools (such as a client's title request) stay on the twin that is already
    running instead of starting the second one. See the section at the end.
 
+> **Update 2026-12-23:** llama-swap `v280` prefers idle models when it evicts
+> ([#1419](https://github.com/mostlygeek/llama-swap/pull/1419), after our
+> [#1416](https://github.com/mostlygeek/llama-swap/issues/1416)). You probably do not need
+> patch 1 there; we have not tested it ourselves yet.
+
 ## Patch 1: busy-aware eviction
 
 ### The problem

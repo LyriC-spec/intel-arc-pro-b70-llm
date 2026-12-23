@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LyriC-spec <53334051+LyriC-spec@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:54:00 +0100
+Subject: [PATCH 9/9] sycl : keep graphs with shared compute buffers, shared
+ attention mask
+
+SYCL compute buffers shared by several contexts no longer invalidate each other's graphs
+(GGML_SYCL_SHARED_REUSE=0 turns this off), and one mask can serve several sequences.
+
+Assisted-by: Claude Code
+---
+ ggml/src/ggml-alloc.c               | 24 +++++++++++++++++++++++-
+ ggml/src/ggml-sycl/fattn-common.hpp |  8 ++++++--
+ ggml/src/ggml-sycl/ggml-sycl.cpp    | 11 +++++++++++
+ 3 files changed, 40 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index 101eae652..e14499a3f 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -463,7 +463,29 @@ static void ggml_vbuffer_reset(struct vbuffer * buf) {
+ 
+ // true if a reset frees state of the tensors in the buffer (e.g. tensor extras)
+ static bool ggml_vbuffer_has_reset(struct vbuffer * buf) {
+-    return buf->chunks[0] != NULL && buf->chunks[0]->iface.reset != NULL;
++    if (buf->chunks[0] == NULL || buf->chunks[0]->iface.reset == NULL) {
++        return false;
++    }
++    // The SYCL buffer has a reset (it frees the tensor extras), but the SYCL backend creates
++    // no extras in compute buffers (ggml_backend_sycl_buffer_init_tensor skips them for GGML_BACKEND_BUFFER_USAGE_COMPUTE),
++    // so there the reset frees nothing. Counting it as a state reset made every allocation of a draft context in the
++    // shared compute buffers (#34202) invalidate the graph of the target context and the other way round: with MTP,
++    // DFlash or DSpark the server reported "graphs reused = 1". GGML_SYCL_SHARED_REUSE=0 restores the upstream behaviour.
++    static int shared_reuse = -1;
++    if (shared_reuse < 0) {
++        const char * env = getenv("GGML_SYCL_SHARED_REUSE");
++        shared_reuse = env ? (atoi(env) != 0) : 1;
++        if (shared_reuse) {
++            GGML_LOG_INFO("[shared-reuse] enabled: a reset of a SYCL compute buffer keeps the graphs of the other allocators\n");
++        }
++    }
++    if (shared_reuse &&
++        ggml_backend_buffer_get_usage(buf->chunks[0]) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
++        strncmp(ggml_backend_buft_name(buf->chunks[0]->buft), "SYCL", 4) == 0 &&
++        strncmp(ggml_backend_buft_name(buf->chunks[0]->buft), "SYCL_Host", 9) != 0) {
++        return false;
++    }
++    return true;
+ }
+ 
+ 
+diff --git a/ggml/src/ggml-sycl/fattn-common.hpp b/ggml/src/ggml-sycl/fattn-common.hpp
+index b67b77827..a40259632 100644
+--- a/ggml/src/ggml-sycl/fattn-common.hpp
++++ b/ggml/src/ggml-sycl/fattn-common.hpp
+@@ -642,6 +642,7 @@ static void flash_attn_mask_to_KV_max(const sycl::half2 * __restrict__ mask,
+                                       int * __restrict__ KV_max,
+                                       const int ne30,
+                                       const int s31,
++                                      const int ne33,  // mask->ne[3], like CUDA #34597
+                                       const int s33,
+                                       int *     buf_iw) {
+     auto      item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+@@ -650,7 +651,9 @@ static void flash_attn_mask_to_KV_max(const sycl::half2 * __restrict__ mask,
+     const int sequence = item_ct1.get_group(1);
+     const int jt       = item_ct1.get_group(2);
+ 
+-    mask += sequence*s33 + jt*ncols1*s31;
++    // the attention kernels read the mask at (sequence % ne33)*nb[3]; with one mask shared by
++    // several sequences (mask->ne[3] == 1, Q->ne[3] > 1) the scan read past it (test_flash_attn_ext_mask_shared).
++    mask += (sequence % ne33)*s33 + jt*ncols1*s31;
+ 
+     if (tid < warp_size) {
+         buf_iw[tid] = 1;
+@@ -1084,12 +1087,13 @@ void launch_fattn(
+ 
+                 auto mask_data_ct0  = (const sycl::half2 *) mask->data;
+                 auto KV_max_ptr_ct1 = KV_max.ptr;
++                const int ne33_ct = (int) mask->ne[3];
+ 
+                 cgh.parallel_for(sycl::nd_range<3>(blocks_num_KV_max * block_dim_KV_max, block_dim_KV_max),
+                                  [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(warp_size)]] {
+                                      GGML_UNUSED(item_ct1);
+                                      flash_attn_mask_to_KV_max<ncols1, warp_size>(
+-                                         mask_data_ct0, KV_max_ptr_ct1, iter_k, s31, s33,
++                                         mask_data_ct0, KV_max_ptr_ct1, iter_k, s31, ne33_ct, s33,
+                                          buf_iw_acc_ct1.get_multi_ptr<sycl::access::decorated::no>().get());
+                                  });
+             });
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 6fee223d6..03fd5be62 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -1346,6 +1346,17 @@ static void ggml_backend_sycl_buffer_reset(ggml_backend_buffer_t buffer) {
+     ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
+ 
+     if (ctx != nullptr) {
++        // ggml-alloc keeps the graphs of the other allocators of a shared compute buffer across
++        // this reset, which is only right while a compute buffer holds no extras (see ggml_vbuffer_has_reset)
++        static const bool shared_reuse = [] {
++            const char * env = getenv("GGML_SYCL_SHARED_REUSE");
++            return env ? atoi(env) != 0 : true;
++        }();
++        if (shared_reuse && !ctx->tensor_extras.empty() &&
++            ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
++            GGML_ABORT("[shared-reuse] a SYCL compute buffer holds %zu tensor extras, run with GGML_SYCL_SHARED_REUSE=0",
++                       ctx->tensor_extras.size());
++        }
+         for (ggml_tensor_extra_gpu * extra : ctx->tensor_extras) {
+             release_extra_gpu(extra);
+         }

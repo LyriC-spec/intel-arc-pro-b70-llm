@@ -12,19 +12,18 @@ Mit den Expertengewichten der ersten acht Ornith-Schichten im RAM kam das erste
 Token nach 13,42 bzw. 8,40 Sekunden.
 [Messdaten](benchmarks/b70-usb4-40-vs-80/runs.csv) · [Einstellungen und Ablauf](benchmarks/b70-usb4-40-vs-80/method.md)
 
-**Zu den Patches:** Wir betreiben einen eigenen Patchsatz für llama.cpp. Alle Zahlen
-sind als „Upstream“ (mit normalem llama.cpp nachstellbar) oder „gepatcht“
-gekennzeichnet. Kurz: Mit aktuellem llama.cpp brauchen die meisten Modelle keine
-Patches mehr. Die Ausnahmen sind GLM-4.7 Flash (zwei- bis dreimal so schnell) und
-Inkling 2 Mini (liest lange Texte schneller ein). Diese beiden Teile liegen als Diff
-gegen `b12809` unter [patches/llama.cpp/](patches/llama.cpp/), ohne Gewähr; der Rest
-bleibt privat. [docs/upstream-vs-patched.md](docs/upstream-vs-patched.md)
+**Zu den Patches:** Alle Zahlen sind als „Upstream“ (mit normalem llama.cpp nachstellbar)
+oder „gepatcht“ gekennzeichnet. Mit aktuellem llama.cpp braucht keines der Modelle hier einen
+Patch, um zu laufen, und den meisten bringt einer nichts. Ausnahmen sind GLM-4.7 Flash
+(schreibt 1,8- bis 3,2-mal so schnell) und Inkling 2 Mini (liest 36 bis 88 % schneller ein).
+Unsere Patches gegen `b13537` liegen unter
+[patches/llama.cpp/b13537/](patches/llama.cpp/b13537/), ohne Gewähr: vier Fehlerkorrekturen,
+die für jede Intel-Karte gelten dürften, und fünf für das Tempo, nur auf der B70 getestet.
 
 **Korrektur (23.12.2026):** Hier stand, Inkling 2 Mini laufe mit Upstream-SYCL gar nicht.
 Das war ungenau und ist überholt: Ältere Stände rechneten die Attention auf der CPU und
 waren sehr langsam, seit #34061 (12.12.2026) läuft Inkling auch ohne unsere Patches auf der
-Karte. Mit `b13537` schreibt es etwa gleich schnell wie gepatcht, liest aber 25 % (9,5K) bis
-46 % (86K) langsamer ein.
+Karte.
 
 ## Das Wichtigste
 
@@ -36,10 +35,12 @@ Karte. Mit `b13537` schreibt es etwa gleich schnell wie gepatcht, liest aber 25 
   zwischen AG02 und Core X lag die Ausgabe bei 44,9 und 45,0 Token/s.
   Der neue Test mit zwei AG03 trennt Ladezeit, Eingabeverarbeitung und Ausgabe.
   Ein Vergleich mit internem PCIe steht aus.
-* **Tempo mit Upstream-llama.cpp** (b12809, Ausgabe kurz / nach 9,5K / bei 86K):
-  Ornith 1.5 35B 104 / 97 / 63, Nemotron 3.5 30B 107 / 102 / 69, Qwen3.8 27B mit MTP
-  58 / 49 / 35, Gemma 4 31B mit MTP 65 / 58 / 51, GLM-4.7 Flash 44 / 33 / 10
-  (gepatcht 91 / 79 / 34).
+* **Tempo mit Upstream-llama.cpp** (b13537, Ausgabe kurz / nach 9K / bei 80K):
+  Ornith 1.5 35B 111 / 103 / 66, Nemotron 3.5 mit MTP 118 / 122 / 67, Qwen4 35B
+  64 / 66 / 52, Muse Glimmer 1.5 mit DFlash 58 / 61 / 53, Qwen3.8 27B mit MTP 52 / 54 / 32,
+  Gemma 4 31B mit MTP 60 / 62 / 48, Inkling 2 Mini mit DSpark 58 / 57 / 45, GLM-4.7 Flash
+  55 / 39 / 10 (gepatcht 98 / 82 / 32). Beide Stände nebeneinander und Werte mit
+  `llama-bench` zum Vergleich mit anderen Karten: [docs/benchmarks.md](docs/benchmarks.md).
 * **Spekulatives Decoding ist der größte Hebel:** MTP bei Qwen3.8 1,9-fach, bei
   Gemma 4 31B 2,3-fach, DFlash bei Muse Glimmer 1,7-fach; `ngram-mod` beim
   Abschreiben mit kleinen Änderungen rund fünffach.

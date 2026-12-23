@@ -1,0 +1,1154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LyriC-spec <53334051+LyriC-spec@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:53:55 +0100
+Subject: [PATCH 6/9] sycl : faster decode for MLA attention (GLM-4.7 Flash)
+
+Decode of 1 to 4 tokens takes a zero-copy oneMKL route, slice products of q8_0 matrices run
+in one ESIMD kernel, and top-k expert selection with a bias is fused.
+
+Assisted-by: Claude Code
+---
+ ggml/src/ggml-sycl/common.hpp        |   5 +
+ ggml/src/ggml-sycl/dmmv.cpp          |  55 ++++++
+ ggml/src/ggml-sycl/dmmv.hpp          |   6 +
+ ggml/src/ggml-sycl/fattn-mkl.cpp     | 279 +++++++++++++++++++++++++--
+ ggml/src/ggml-sycl/fattn.cpp         |  24 +++
+ ggml/src/ggml-sycl/ggml-sycl.cpp     | 104 ++++++++++
+ ggml/src/ggml-sycl/topk-moe.cpp      |  98 +++++++---
+ tests/test-backend-ops/attention.cpp |  15 ++
+ tests/test-backend-ops/fusion.cpp    |  45 +++++
+ tests/test-backend-ops/gemm.cpp      |  73 +++++++
+ 10 files changed, 668 insertions(+), 36 deletions(-)
+
+diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
+index 14e1ea56c..1447b6b0f 100644
+--- a/ggml/src/ggml-sycl/common.hpp
++++ b/ggml/src/ggml-sycl/common.hpp
+@@ -184,6 +184,11 @@ extern int g_ggml_sycl_graph_eviction_timeout;
+ extern int g_ggml_sycl_dnnl_deterministic;   // GGML_SYCL_DNNL_DETERMINISTIC, default 1
+ extern int g_ggml_sycl_binbcast_guard;       // GGML_SYCL_BINBCAST_GUARD, default 1
+ extern int g_ggml_sycl_getrows_chunk;        // GGML_SYCL_GETROWS_CHUNK, default 1
++extern int g_ggml_sycl_mla_decode_min_kv;    // GGML_SYCL_MLA_DECODE_MIN_KV, default 256 (0 = off)
++extern int g_ggml_sycl_mm3d_max_cols;        // GGML_SYCL_MM3D_MAX_COLS, default 8 (0 = off)
++extern int g_ggml_sycl_mm3d_esimd;           // GGML_SYCL_MM3D_ESIMD, default -1 (automatic)
++extern int g_ggml_sycl_mm3d_threads;         // GGML_SYCL_MM3D_THREADS, default 1280
++extern int g_ggml_sycl_topk_bias;            // GGML_SYCL_TOPK_BIAS, default 1 (0 = off)
+ 
+ 
+ #define CHECK_TRY_ERROR(expr)                                            \
+diff --git a/ggml/src/ggml-sycl/dmmv.cpp b/ggml/src/ggml-sycl/dmmv.cpp
+index 6269a6dbe..2b5f55b1c 100644
+--- a/ggml/src/ggml-sycl/dmmv.cpp
++++ b/ggml/src/ggml-sycl/dmmv.cpp
+@@ -2010,6 +2010,61 @@ bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(enum ggml_type src0_type
+     }
+ }
+ 
++// slice product in one ESIMD kernel. A thread computes R rows of the same slice and column: per block (32 values)
++// the activations are loaded once, then for each row 32 int8 are loaded, converted to f32, multiplied and added to 32 partial sums.
++// R = 1 is one thread per output value. Layout: block_q8_0 unchanged (scale, 32 int8).
++template <int R>
++static void mm3d_q8_0_esimd_launch(const void * w, const char * x, float * y, size_t nsl, size_t ncols, size_t nrows, int nblk,
++                                   size_t xnb1, size_t xnb2, dpct::queue_ptr stream) {
++    const size_t ngrp = (nrows + R - 1) / R;
++    stream->parallel_for(sycl::range<1>(nsl * ncols * ngrp), [=](sycl::id<1> idx) [[intel::sycl_explicit_simd]] {
++        using namespace sycl::ext::intel::esimd;
++        const size_t i  = idx[0];
++        const size_t g  = i % ngrp;
++        const size_t c  = (i / ngrp) % ncols;
++        const size_t sl = i / (ngrp * ncols);
++        const size_t r0 = g * R;
++        const uint8_t * wsl = (const uint8_t *) w + sl * nrows * (size_t) nblk * sizeof(block_q8_0);
++        const float *   xv  = (const float *) (x + c * xnb1 + sl * xnb2);
++        simd<float, 32> acc[R];
++#pragma unroll
++        for (int k = 0; k < R; ++k) {
++            acc[k] = 0.0f;
++        }
++        for (int b = 0; b < nblk; ++b) {
++            simd<float, 32> xb;
++            xb.copy_from(xv + b * QK8_0);
++#pragma unroll
++            for (int k = 0; k < R; ++k) {
++                const size_t    r   = r0 + k < nrows ? r0 + k : nrows - 1;   // tail of the last group: read the last row, do not write it
++                const uint8_t * blk = wsl + (r * (size_t) nblk + (size_t) b) * sizeof(block_q8_0);
++                const float     d   = (float) *(const sycl::half *) blk;
++                simd<int8_t, 32> q;
++                q.copy_from((const int8_t *) (blk + sizeof(sycl::half)));
++                acc[k] += convert<float>(q) * xb * d;
++            }
++        }
++        float * yo = y + (sl * ncols + c) * nrows + r0;
++#pragma unroll
++        for (int k = 0; k < R; ++k) {
++            if (r0 + k < nrows) {
++                yo[k] = reduce<float>(acc[k], std::plus<>{});
++            }
++        }
++    });
++}
++
++void ggml_sycl_mm3d_q8_0_esimd(const void * w, const char * x, float * y, size_t nsl, size_t ncols, size_t nrows, int nblk,
++                               size_t xnb1, size_t xnb2, int rows_per_thread, dpct::queue_ptr stream) {
++    switch (rows_per_thread) {
++        case 2:  mm3d_q8_0_esimd_launch<2>(w, x, y, nsl, ncols, nrows, nblk, xnb1, xnb2, stream); break;
++        case 4:  mm3d_q8_0_esimd_launch<4>(w, x, y, nsl, ncols, nrows, nblk, xnb1, xnb2, stream); break;
++        case 8:  mm3d_q8_0_esimd_launch<8>(w, x, y, nsl, ncols, nrows, nblk, xnb1, xnb2, stream); break;
++        case 16: mm3d_q8_0_esimd_launch<16>(w, x, y, nsl, ncols, nrows, nblk, xnb1, xnb2, stream); break;
++        default: mm3d_q8_0_esimd_launch<1>(w, x, y, nsl, ncols, nrows, nblk, xnb1, xnb2, stream); break;
++    }
++}
++
+ #endif // GGML_SYCL_DMMV_HAS_ESIMD
+ 
+ void ggml_sycl_op_dequantize_mul_mat_vec(
+diff --git a/ggml/src/ggml-sycl/dmmv.hpp b/ggml/src/ggml-sycl/dmmv.hpp
+index 1d1d3d91a..96d76a544 100644
+--- a/ggml/src/ggml-sycl/dmmv.hpp
++++ b/ggml/src/ggml-sycl/dmmv.hpp
+@@ -40,4 +40,10 @@ bool ggml_sycl_mul_mat_vec_q_id_reorder_esimd(
+     int ncols, int nrows, int n_experts_used, size_t expert_weight_stride, size_t dst_row_stride,
+     size_t src1_row_stride, dpct::queue_ptr stream);
+ 
++// slice product q8_0 (unchanged block layout) times f32 in one ESIMD kernel, rows_per_thread rows per thread
++// (1, 2, 4, 8, 16). w: nsl*nrows rows of nblk q8_0 blocks each; x: f32, column c of slice sl at x + c*xnb1 + sl*xnb2;
++// y: (nrows, ncols, nsl) contiguous. Only defined when GGML_SYCL_DMMV_HAS_ESIMD (caller: ggml_sycl_mul_mat_3d_q8).
++void ggml_sycl_mm3d_q8_0_esimd(const void * w, const char * x, float * y, size_t nsl, size_t ncols, size_t nrows, int nblk,
++                               size_t xnb1, size_t xnb2, int rows_per_thread, dpct::queue_ptr stream);
++
+ #endif // GGML_SYCL_DMMV_HPP
+diff --git a/ggml/src/ggml-sycl/fattn-mkl.cpp b/ggml/src/ggml-sycl/fattn-mkl.cpp
+index 09b184cbb..b4f4dd064 100644
+--- a/ggml/src/ggml-sycl/fattn-mkl.cpp
++++ b/ggml/src/ggml-sycl/fattn-mkl.cpp
+@@ -5,6 +5,14 @@
+ // All GQA query heads sharing a KV head are batched into single
+ // GEMM calls, amortizing MKL launch overhead across K and V reuse.
+ //
++// this file is ours as a whole; upstream
++// has not changed it between b13085 and b13537 (both blob 09b184cb). New against upstream: the zero-copy single-chunk mode
++// for the GLM-4.7 Flash decode (mla_direct: Q packing and normalisation for all GQA groups in one kernel each, GEMMs read the
++// KV cache in place, one Q tile), reached only through the route in fattn.cpp (GGML_SYCL_MLA_DECODE_MIN_KV, default 256,
++// 0 = off). The Inkling parts of our previous build stay unchanged (attention sinks, indexed bias in the online softmax, chunk classes with
++// GGML_SYCL_FA_BIAS_UNIFORM): the upstream dispatcher sends neither sinks nor an indexed bias here, so they do not run in this patch set.
++// GGML_SYCL_MKL_FA_CHUNK (default 8192 = MKL_FA_CHUNK_SIZE_KV, as upstream) is a measurement knob for every MKL call.
++
+ 
+ #include "common.hpp"
+ #include "fattn-common.hpp"
+@@ -77,6 +85,74 @@ static void mkl_fa_pack_q_fp16(
+     }
+ }
+ 
++// Same packing as mkl_fa_pack_q_fp16, but all GQA groups in ONE kernel.
++// Decode has only n_queries * gqa_ratio (e.g. 20) rows; one launch per group would dominate the call.
++static void mkl_fa_pack_q_fp16_merged(
++    dpct::queue_ptr stream,
++    sycl::half * __restrict dst,
++    const float * __restrict q_src,
++    int n_queries, int DKQ,
++    int gqa_ratio, int kvh_base_head,
++    float q_scale, int64_t q_row_stride, int64_t q_head_stride,
++    int64_t wg_size) {
++
++    const int64_t n_elem = (int64_t)gqa_ratio * n_queries * DKQ;
++    const int64_t wg = ((n_elem + wg_size - 1) / wg_size) * wg_size;
++
++    stream->submit([&](sycl::handler & cgh) {
++        cgh.parallel_for(sycl::nd_range<1>(wg, wg_size),
++            [=](sycl::nd_item<1> item) {
++                int64_t e = item.get_global_id(0);
++                if (e >= n_elem) return;
++
++                int64_t r   = e / DKQ;            // row = iqg * n_queries + q
++                int64_t d   = e - r * DKQ;
++                int64_t iqg = r / n_queries;
++                int64_t q   = r - iqg * n_queries;
++                int64_t iqh = kvh_base_head + iqg;
++
++                int64_t src_off = d
++                    + q * q_row_stride
++                    + iqh * q_head_stride;
++
++                dst[e] = sycl::half(
++                    q_src[src_off] * q_scale);
++            });
++    });
++}
++
++// Same normalization as mkl_fa_normalize_head, all GQA groups in ONE kernel.
++static void mkl_fa_normalize_merged(
++    dpct::queue_ptr stream,
++    float * __restrict dst_batch,
++    const float * __restrict VKQ_accum,
++    const float * __restrict KQ_sum,
++    int kvh_base_head, int gqa_ratio, int n_queries, int DV, int n_q_heads,
++    int64_t wg_size, const sycl::event & dep_event) {
++
++    const int64_t n_elem = (int64_t)gqa_ratio * n_queries * DV;
++    const int64_t wg = ((n_elem + wg_size - 1) / wg_size) * wg_size;
++
++    stream->submit([&](sycl::handler & cgh) {
++        cgh.depends_on(dep_event);
++        cgh.parallel_for(sycl::nd_range<1>(wg, wg_size),
++            [=](sycl::nd_item<1> item) {
++                int64_t e = item.get_global_id(0);
++                if (e >= n_elem) return;
++
++                int64_t r   = e / DV;             // row = iqg * n_queries + jc
++                int64_t v   = e - r * DV;
++                int64_t iqg = r / n_queries;
++                int64_t jc  = r - iqg * n_queries;
++                int64_t iqh = kvh_base_head + iqg;
++
++                float inv_sum = 1.0f / KQ_sum[r];
++                // Interleaved dst layout (matching TILE): offset = (query * n_q_heads + head) * DV
++                dst_batch[(jc * n_q_heads + iqh) * (int64_t)DV + v] = VKQ_accum[e] * inv_sum;
++            });
++    });
++}
++
+ // Zero-initialize the online softmax state arrays.
+ // KQ_max → -inf, KQ_sum → 0, VKQ_accum → 0.
+ // Merged into one kernel to avoid per-array launch overhead.
+@@ -131,6 +207,10 @@ static void mkl_fa_online_softmax_chunk(
+     int kvh_head,
+     const sycl::half * mask_data, int64_t mask_head_stride,
+     int64_t mask_row_stride, int mask_n_heads,
++    // indexed bias of one stream: table [bins, heads, queries], indices [n_kv, queries], and per query the bin
++    // shared by all cells of this chunk (-1: read mask and indices per cell)
++    const float * bias_tab, const int32_t * bias_idx, const int32_t * bias_uni,
++    int bias_bins, int bias_heads, int bias_n_kv,
+     float logit_softcap, int64_t wg_size,
+     const sycl::event & dep_event) {
+ 
+@@ -164,15 +244,37 @@ static void mkl_fa_online_softmax_chunk(
+                     mask_h   = mask_data + (int64_t)m_head * mask_head_stride;
+                     m_stride = mask_row_stride;
+                 }
+-                // Score at chunk offset i — original per-element math.
++                // indexed bias of this query row and Q head
++                const float *   tab_row = nullptr;
++                const int32_t * idx_row = nullptr;
++                int   uni   = -1;
++                float cbias = 0.0f;
++                if (bias_tab) {
++                    tab_row = bias_tab + ((int64_t)q_row * bias_heads + (kvh_head + gqa_group)) * bias_bins;
++                    idx_row = bias_idx + (int64_t)q_row * bias_n_kv + chunk_start;
++                    if (bias_uni) {
++                        uni = bias_uni[q_row];
++                    }
++                    if (uni >= 0) {
++                        cbias = tab_row[uni];
++                    }
++                }
++                // Score at chunk offset i — original per-element math; the mask and the bias are summed first (as ggml-cpu).
+                 auto score = [&](int i) {
+                     float s = KQ_row[i];
+                     if (logit_softcap != 0.0f) {
+                         s = logit_softcap * sycl::tanh(s);
+                     }
++                    if (uni >= 0) {
++                        return s + cbias;
++                    }
+                     if (mask_h) {
+-                        s += (float)mask_h[q_row * m_stride
++                        float mv = (float)mask_h[q_row * m_stride
+                             + (chunk_start + i)];
++                        if (tab_row) {
++                            mv += tab_row[idx_row[i]];
++                        }
++                        s += mv;
+                     }
+                     return s;
+                 };
+@@ -210,6 +312,71 @@ static void mkl_fa_online_softmax_chunk(
+     });
+ }
+ 
++// per KV chunk and query, the bin that all cells of the chunk share if their mask is 0, else -1.
++// With a long cache almost every chunk lies beyond the extent of the relative-position bias for every query of the batch: the
++// bias is then one value per query row and head, and the softmax reads neither the mask nor the indices for that chunk.
++// One work-group per (chunk, query), read once per attention call (the softmax runs once per Q head).
++static void mkl_fa_bias_uniform(
++    dpct::queue_ptr stream,
++    int32_t * __restrict uni,
++    const int32_t * idx, const sycl::half * mask, int64_t mask_row_stride,
++    int n_queries, int n_kv, int chunk_size, int n_chunks, int64_t wg_size) {
++    const int64_t n_groups   = (int64_t)n_chunks * n_queries;
++    const int     local_size = (int)wg_size;
++    stream->parallel_for(sycl::nd_range<1>(n_groups * wg_size, wg_size),
++        [=](sycl::nd_item<1> item) {
++            const int local_id = (int)item.get_local_id(0);
++            const int group    = (int)item.get_group(0);
++            const int c        = group / n_queries;
++            const int q        = group - c * n_queries;
++            const int c0       = c * chunk_size;
++            const int len      = (n_kv - c0) < chunk_size ? (n_kv - c0) : chunk_size;
++            const int32_t *    ir = idx + (int64_t)q * n_kv + c0;
++            const sycl::half * mr = mask + (int64_t)q * mask_row_stride + c0;
++            int lo  = INT32_MAX;
++            int hi  = INT32_MIN;
++            int bad = 0;
++            for (int i = local_id; i < len; i += local_size) {
++                const int b = ir[i];
++                lo = b < lo ? b : lo;
++                hi = b > hi ? b : hi;
++                if ((float)mr[i] != 0.0f) {
++                    bad = 1;
++                }
++            }
++            lo  = sycl::reduce_over_group(item.get_group(), lo, sycl::minimum<int>());
++            hi  = sycl::reduce_over_group(item.get_group(), hi, sycl::maximum<int>());
++            bad = sycl::reduce_over_group(item.get_group(), bad, sycl::maximum<int>());
++            if (local_id == 0) {
++                uni[group] = (bad == 0 && lo == hi) ? lo : -1;
++            }
++        });
++}
++
++// Attention sinks: one more softmax term per query row with the value exp(sink[head]) and no V contribution.
++// VKQ_accum and KQ_sum are relative to exp(-KQ_max), so the term is exp(sink - KQ_max) added to the denominator
++// (same result as the rescale in the TILE kernel and in ggml-cpu; a row with everything masked gets inf and an output of 0).
++static void mkl_fa_add_sinks(
++    dpct::queue_ptr stream,
++    float * __restrict KQ_sum,
++    const float * __restrict KQ_max,
++    const float * __restrict sinks,
++    int kvh_base_head, int n_queries, int n_query_rows,
++    int64_t wg_size) {
++
++    const int64_t wg = ((n_query_rows + wg_size - 1) / wg_size) * wg_size;
++
++    stream->submit([&](sycl::handler & cgh) {
++        cgh.parallel_for(sycl::nd_range<1>(wg, wg_size),
++            [=](sycl::nd_item<1> item) {
++                const int r = (int)item.get_global_id(0);
++                if (r >= n_query_rows) return;
++                const float sink = sinks[kvh_base_head + r / n_queries];
++                KQ_sum[r] += sycl::exp(sink - KQ_max[r]);
++            });
++    });
++}
++
+ // Write one GQA group's normalized output to its destination head.
+ static void mkl_fa_normalize_head(
+     dpct::queue_ptr stream,
+@@ -361,10 +528,12 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
+     const ggml_tensor * K    = dst->src[1];
+     const ggml_tensor * V    = dst->src[2];
+     const ggml_tensor * mask = dst->src[3];
++    const ggml_tensor * sinks = dst->src[4];
+     ggml_tensor * KQV = dst;
+ 
+     GGML_ASSERT(Q->type == GGML_TYPE_F32);
+     GGML_ASSERT(KQV->type == GGML_TYPE_F32);
++    GGML_ASSERT(!sinks || (sinks->type == GGML_TYPE_F32 && sinks->ne[0] == Q->ne[2]));
+ 
+     // --- Op params ---
+     float scale = 1.0f, max_bias = 0.0f, logit_softcap = 0.0f;
+@@ -389,13 +558,36 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
+     GGML_ASSERT(max_bias == 0.0f);  // ALiBi not supported
+     GGML_ASSERT(Q->ne[3] == K->ne[3] || K->ne[3] == 1);
+ 
+-    const int chunk_size = std::min(MKL_FA_CHUNK_SIZE_KV, n_kv);
++    // Zero-copy single-chunk mode for GLM-4.7 Flash decode (dispatcher: fattn.cpp).
++    // K is one dense F16 head (row = DKQ halves), V is a DV-wide view of the same rows. Both GEMMs read the KV
++    // cache in place (lda = row stride), the whole cache is one chunk, Q packing and normalization are one
++    // kernel each. The prefill path (n_queries >= 32) is untouched.
++    // the zero-copy mode below is for the GLM decode route only; an indexed bias arrives here with fewer than
++    // 32 query tokens too and takes the chunked path
++    const bool mla_direct = n_queries < 32 && !ggml_flash_attn_ext_bias_is_indexed(dst);
++    // indexed bias (dispatcher: fattn.cpp, only with n_queries >= 32)
++    const ggml_tensor * bias_table = ggml_flash_attn_ext_bias_is_indexed(dst) ? dst->src[6] : nullptr;
++    const ggml_tensor * bias_index = bias_table ? dst->src[7] : nullptr;
++    GGML_ASSERT(!bias_table || (!mla_direct && mask != nullptr && mask->ne[2] == 1));
++    if (mla_direct) {
++        GGML_ASSERT(n_batch == 1 && n_kv_heads == 1 && V->ne[2] == 1);
++        GGML_ASSERT(K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16);
++        GGML_ASSERT(K->nb[1] == (size_t)DKQ * 2 && V->nb[1] == K->nb[1] && DV <= DKQ);
++        GGML_ASSERT(mask != nullptr && logit_softcap == 0.0f);
++    }
++    const int64_t mla_ld = (int64_t)K->nb[1] / 2;   // row stride in halves (actual fp16 size is 2 bytes)
++
++    // GGML_SYCL_MKL_FA_CHUNK: KV cells per chunk (default 8192, at least 256), for measurements
++    static const int b70_chunk_env = ggml_sycl_get_env("GGML_SYCL_MKL_FA_CHUNK", MKL_FA_CHUNK_SIZE_KV);
++    const int chunk_size = mla_direct ? n_kv : std::min(std::max(256, b70_chunk_env), n_kv);
+ 
+     // Query rows are processed in tiles of q_tile_rows so the score buffers
+     // (KQ_f32/S_f16 = q_tile_rows * chunk_size) stay bounded regardless of
+     // batch size. n_query_rows <= Q_TILE is a single tile (no extra work).
+     static int q_tile_env = ggml_sycl_get_env("GGML_SYCL_MKL_FA_Q_TILE", MKL_FA_Q_TILE);
+-    const int q_tile_rows = std::max(1, std::min(q_tile_env, n_query_rows));
++    // the MLA direct mode writes VKQ to VKQ_accum without a tile offset, so there is always exactly one tile
++    // (wrong before when GGML_SYCL_MKL_FA_Q_TILE was set below the number of query rows).
++    const int q_tile_rows = mla_direct ? n_query_rows : std::max(1, std::min(q_tile_env, n_query_rows));
+ 
+     const int64_t wg_size = MKL_FA_WG_SIZE;
+ 
+@@ -507,15 +699,37 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
+     KQ_max.alloc(n_query_rows);
+     KQ_sum.alloc(n_query_rows);
+     Q_head_f16.alloc((size_t)n_query_rows * DKQ);
++    sycl::half * V_chunk_f16_ptr;
++    if (mla_direct) {
++        // no copies: GEMM operands point into the KV cache
++        V_chunk_f16_ptr = nullptr;
++    } else {
+     K_chunk_f16.alloc((size_t)chunk_size * DKQ);
+ 
+-    sycl::half * V_chunk_f16_ptr;
+     if (V_is_K_view) {
+         V_chunk_f16_ptr = K_chunk_f16.ptr;   // V aliases K (DV == DKQ)
+     } else {
+         V_chunk_f16.alloc((size_t)chunk_size * DV);
+         V_chunk_f16_ptr = V_chunk_f16.ptr;
+     }
++    }
++
++    // one entry per (KV chunk, query) of a stream; GGML_SYCL_FA_BIAS_UNIFORM=0 reads mask and indices everywhere.
++    // The pool is a stack: this buffer is declared and allocated after all others, so it is released first.
++    static const int b70_bias_uniform = ggml_sycl_get_env("GGML_SYCL_FA_BIAS_UNIFORM", 1);
++    const int     bias_bins     = bias_table ? (int)bias_table->ne[0] : 0;
++    const int     bias_n_chunks = (n_kv + chunk_size - 1) / chunk_size;
++    ggml_sycl_pool_alloc<int32_t> bias_uni(pool);
++    int32_t *     bias_uni_ptr  = nullptr;
++    if (bias_table && b70_bias_uniform) {
++        bias_uni_ptr = bias_uni.alloc((size_t)bias_n_chunks * n_queries);
++    }
++    static bool b70_bias_logged = false;
++    if (bias_table && !b70_bias_logged) {
++        GGML_LOG_INFO("[inkling] indexed bias in the MKL softmax: n_kv=%d n_q=%d bins=%d chunk=%d uniform=%d\n",
++                n_kv, n_queries, bias_bins, chunk_size, bias_uni_ptr != nullptr);
++        b70_bias_logged = true;
++    }
+ 
+     sycl::half * Q_head_f16_ptr  = Q_head_f16.ptr;
+     float      * KQ_f32_ptr      = KQ_f32.ptr;
+@@ -524,7 +738,12 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
+     float      * VKQ_accum_ptr   = VKQ_accum.ptr;
+     float      * KQ_max_ptr      = KQ_max.ptr;
+     float      * KQ_sum_ptr      = KQ_sum.ptr;
+-    sycl::half * K_chunk_f16_ptr = K_chunk_f16.ptr;
++    sycl::half * K_chunk_f16_ptr = mla_direct ? nullptr : K_chunk_f16.ptr;
++    // GEMM operands and leading dimensions (direct: KV cache rows, else dense chunk copies)
++    sycl::half * const gemm_K   = mla_direct ? (sycl::half *)K->data : K_chunk_f16_ptr;
++    sycl::half * const gemm_V   = mla_direct ? (sycl::half *)V->data : V_chunk_f16_ptr;
++    const int64_t gemm_K_ld     = mla_direct ? mla_ld : (int64_t)DKQ;
++    const int64_t gemm_V_ld     = mla_direct ? mla_ld : (int64_t)DV;
+ 
+     const float alpha = 1.0f;
+     const float beta  = 0.0f;
+@@ -542,27 +761,47 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
+                 + m_batch * (mask->nb[3] / 2);  // 2 = actual fp16 device size
+         }
+ 
++        // table, indices and chunk classes of this stream (queries of all streams are flattened stream-major)
++        const float *   bias_tab_s = bias_table
++            ? (const float *)bias_table->data + (int64_t)ib * n_queries * n_q_heads * bias_bins : nullptr;
++        const int32_t * bias_idx_s = bias_table
++            ? (const int32_t *)bias_index->data + (int64_t)ib * n_queries * n_kv : nullptr;
++        if (bias_uni_ptr) {
++            mkl_fa_bias_uniform(stream, bias_uni_ptr, bias_idx_s, mask_batch, mask_row_stride,
++                n_queries, n_kv, chunk_size, bias_n_chunks, wg_size);
++        }
++
+         for (int ikvh = 0; ikvh < n_kv_heads; ikvh++) {
+             int kvh_base_head = ikvh * gqa_ratio;
+ 
+             // 1. Pack all GQA Q heads into fp16 (full n_query_rows)
++            if (mla_direct) {
++                mkl_fa_pack_q_fp16_merged(stream,
++                    Q_head_f16_ptr, Q_batch,
++                    n_queries, DKQ,
++                    gqa_ratio, kvh_base_head,
++                    q_scale, q_row_stride, q_head_stride, wg_size);
++            } else {
+             mkl_fa_pack_q_fp16(stream,
+                 Q_head_f16_ptr, Q_batch,
+                 n_queries, DKQ,
+                 gqa_ratio, kvh_base_head,
+                 q_scale, q_row_stride, q_head_stride, wg_size);
++            }
+ 
+             // 2. Initialize softmax state (full n_query_rows)
+             mkl_fa_init_softmax_state(stream,
+                 KQ_max_ptr, KQ_sum_ptr, VKQ_accum_ptr,
+                 n_query_rows, DV, wg_size);
+ 
++            sycl::event mla_vkq_done;   // last V GEMM of the single chunk
++
+             // 3. KV chunk loop (OUTER): dequant each chunk once, then tile queries.
+             for (int chunk_start = 0; chunk_start < n_kv; chunk_start += chunk_size) {
+                 int this_chunk = std::min(chunk_size, n_kv - chunk_start);
+ 
+                 // 3a. Dequant this KV chunk to dense fp16 (once per chunk)
+-                {
++                if (!mla_direct) {
+                     MKL_TAKE_TIME(t0);
+                     mkl_fa_dequant_chunk(stream, K_desc, KQV,
+                         K_chunk_f16_ptr, ikvh, ib, chunk_start, this_chunk);
+@@ -585,7 +824,7 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
+                             transpose::trans, transpose::nontrans,
+                             this_chunk, q_rows, DKQ,
+                             alpha,
+-                            K_chunk_f16_ptr, DKQ,
++                            gemm_K, gemm_K_ld,
+                             Q_head_f16_ptr + (int64_t)q0 * DKQ, DKQ,
+                             beta,
+                             KQ_f32_ptr, this_chunk,
+@@ -603,6 +842,9 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
+                             kvh_base_head,
+                             mask_batch, mask_head_stride,
+                             mask_row_stride, mask_n_heads,
++                            bias_tab_s, bias_idx_s,
++                            bias_uni_ptr ? bias_uni_ptr + (int64_t)(chunk_start / chunk_size) * n_queries : nullptr,
++                            bias_bins, n_q_heads, n_kv,
+                             logit_softcap, wg_size, kq_done);
+                         MKL_ACCUM(softmax_time_us, t0);
+                     }
+@@ -614,15 +856,18 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
+                             transpose::nontrans, transpose::nontrans,
+                             DV, q_rows, this_chunk,
+                             alpha,
+-                            V_chunk_f16_ptr, DV,
++                            gemm_V, gemm_V_ld,
+                             S_f16_ptr, this_chunk,
+                             beta,
+-                            VKQ_chunk_ptr, DV,
++                            // single chunk: write straight into the accumulator (beta = 0)
++                            mla_direct ? VKQ_accum_ptr : VKQ_chunk_ptr, DV,
+                             std::vector<sycl::event>{*stream->ext_oneapi_get_last_event()});
+                         MKL_ACCUM(gemm_vkq_time_us, t0);
+                     }
+                     // VKQ_accum[q0..] += VKQ_chunk
+-                    {
++                    if (mla_direct) {
++                        mla_vkq_done = vkq_done;
++                    } else {
+                         const int64_t n_total = (int64_t)q_rows * DV;
+                         const int64_t wg = ((n_total + wg_size - 1) / wg_size)
+                             * wg_size;
+@@ -641,7 +886,19 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
+                 }
+             }
+ 
++            // sinks enter the denominator after the last chunk (in-order queue: after the last softmax)
++            if (sinks) {
++                mkl_fa_add_sinks(stream, KQ_sum_ptr, KQ_max_ptr, (const float *)sinks->data,
++                    kvh_base_head, n_queries, n_query_rows, wg_size);
++            }
++
+             // 4. Normalize and scatter each GQA head to dst
++            if (mla_direct) {
++                mkl_fa_normalize_merged(stream,
++                    dst_batch, VKQ_accum_ptr, KQ_sum_ptr,
++                    kvh_base_head, gqa_ratio, n_queries, DV, n_q_heads,
++                    wg_size, mla_vkq_done);
++            } else
+             for (int iqg = 0; iqg < gqa_ratio; iqg++) {
+                 int     iqh        = kvh_base_head + iqg;
+                 int64_t src_offset = (int64_t)iqg * n_queries * DV;
+diff --git a/ggml/src/ggml-sycl/fattn.cpp b/ggml/src/ggml-sycl/fattn.cpp
+index 8c9ee3161..b5a020530 100644
+--- a/ggml/src/ggml-sycl/fattn.cpp
++++ b/ggml/src/ggml-sycl/fattn.cpp
+@@ -184,6 +184,30 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
+         V->ne[0] == 512 && gqa_ratio == 20 &&
+         K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
+ 
++    // GLM-4.7 Flash decode (1..4 query tokens) on a long KV cache.
++    // Without this route the MLA shape 576/512 has no fast decode path (MKL needs >= 32 query rows, oneDNN equal K/V
++    // head sizes, DPAS/VEC/XMX-D256 other head sizes) and falls to the TILE kernel, whose time grows with the KV length
++    // (83K context: 9 tokens/s). The MKL kernel has a zero-copy single-chunk mode for exactly this layout: one dense
++    // KV head, native F16, V a 512-wide view of the 576-wide K rows (mla_direct in fattn-mkl.cpp).
++    // GGML_SYCL_MLA_DECODE_MIN_KV = smallest n_kv for the route, default 256 (our previous build operation), 0 = off (upstream dispatcher:
++    // TILE-576 of #33323); read in ggml_check_sycl. Needs GGML_SYCL_ENABLE_MKL_FA=1 (default). this patch set: the indexed-bias check is
++    // upstream's bias_indexed (our previous build had its own b70_indexed).
++    const int mla_decode_min_kv = g_ggml_sycl_mla_decode_min_kv;
++    if (!bias_indexed && mla_decode_min_kv > 0 && g_ggml_sycl_enable_mkl_fa == 1 && glm_mla_shape && mask && !sinks &&
++        Q->ne[1] <= 4 && K->ne[1] >= mla_decode_min_kv &&
++        max_bias == 0.0f && logit_softcap == 0.0f &&
++        Q->ne[3] == 1 && K->ne[3] == 1 && K->ne[2] == 1 && V->ne[2] == 1 &&
++        mask->ne[2] == 1 && mask->ne[3] == 1 &&
++        K->nb[1] == (size_t) K->ne[0] * 2 && V->view_src && V->nb[1] == K->nb[1]) {
++        static bool mla_route_logged = false;
++        if (!mla_route_logged) {
++            GGML_LOG_INFO("[mla-decode] enabled: min_kv=%d DKQ=576 DV=512 gqa=20 F16, zero-copy MKL decode\n",
++                          mla_decode_min_kv);
++            mla_route_logged = true;
++        }
++        return BEST_FATTN_KERNEL_MKL;
++    }
++
+     if (g_ggml_sycl_enable_mkl_fa == 1 && !bias_indexed && mask && !sinks && gqa_ratio >= 2 &&
+         (standard_shape || glm_mla_shape) &&
+         Q->ne[1] >= 32 && K->ne[1] >= 1024 &&
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 03ef9fffc..8759ad04a 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -130,6 +130,11 @@ int g_ggml_sycl_prioritize_dmmv = 0;
+ int g_ggml_sycl_dnnl_deterministic = 1;
+ int g_ggml_sycl_binbcast_guard = 1;
+ int g_ggml_sycl_getrows_chunk = 1;
++int g_ggml_sycl_mla_decode_min_kv = 256;
++int g_ggml_sycl_mm3d_max_cols = 8;
++int g_ggml_sycl_mm3d_esimd = -1;
++int g_ggml_sycl_mm3d_threads = 1280;
++int g_ggml_sycl_topk_bias = 1;
+ int g_ggml_sycl_xmx_gather_types = GGML_SYCL_XMX_GATHER_TYPES_DEFAULT;
+ int g_ggml_sycl_xmx_gather_shapes = GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT;
+ int g_ggml_sycl_xmx_emulated_hw = 0;
+@@ -527,6 +532,11 @@ static void ggml_check_sycl() try {
+         g_ggml_sycl_dnnl_deterministic = ggml_sycl_get_env("GGML_SYCL_DNNL_DETERMINISTIC", 1);
+         g_ggml_sycl_binbcast_guard = ggml_sycl_get_env("GGML_SYCL_BINBCAST_GUARD", 1);
+         g_ggml_sycl_getrows_chunk = ggml_sycl_get_env("GGML_SYCL_GETROWS_CHUNK", 1);
++        g_ggml_sycl_mla_decode_min_kv = ggml_sycl_get_env("GGML_SYCL_MLA_DECODE_MIN_KV", 256);
++        g_ggml_sycl_mm3d_max_cols = ggml_sycl_get_env("GGML_SYCL_MM3D_MAX_COLS", 8);
++        g_ggml_sycl_mm3d_esimd = ggml_sycl_get_env("GGML_SYCL_MM3D_ESIMD", -1);
++        g_ggml_sycl_mm3d_threads = ggml_sycl_get_env("GGML_SYCL_MM3D_THREADS", 1280);
++        g_ggml_sycl_topk_bias = ggml_sycl_get_env("GGML_SYCL_TOPK_BIAS", 1);
+ 
+         GGML_SYCL_DEBUG("[SYCL] call ggml_check_sycl\n");
+ 
+@@ -682,6 +692,11 @@ static void ggml_check_sycl() try {
+         GGML_LOG_INFO("  GGML_SYCL_DNNL_DETERMINISTIC: %d\n", g_ggml_sycl_dnnl_deterministic);
+         GGML_LOG_INFO("  GGML_SYCL_BINBCAST_GUARD: %d\n", g_ggml_sycl_binbcast_guard);
+         GGML_LOG_INFO("  GGML_SYCL_GETROWS_CHUNK: %d\n", g_ggml_sycl_getrows_chunk);
++        GGML_LOG_INFO("  GGML_SYCL_MLA_DECODE_MIN_KV: %d\n", g_ggml_sycl_mla_decode_min_kv);
++        GGML_LOG_INFO("  GGML_SYCL_MM3D_MAX_COLS: %d\n", g_ggml_sycl_mm3d_max_cols);
++        GGML_LOG_INFO("  GGML_SYCL_MM3D_ESIMD: %d\n", g_ggml_sycl_mm3d_esimd);
++        GGML_LOG_INFO("  GGML_SYCL_MM3D_THREADS: %d\n", g_ggml_sycl_mm3d_threads);
++        GGML_LOG_INFO("  GGML_SYCL_TOPK_BIAS: %d\n", g_ggml_sycl_topk_bias);
+ 
+ /* NOT REMOVE, keep it for next optimize for XMX.
+ #if defined(GGML_SYCL_SUPPORT_XMX) && !defined(GGML_SYCL_FORCE_MMQ)
+@@ -5432,9 +5447,98 @@ static bool can_use_mul_mat_q(const ggml_tensor * src0, const ggml_tensor * src1
+     return src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
+ }
+ 
++// matrix product over slices (src0 q8_0 with ne[2] > 1, one matrix and one
++// set of activations per slice), as the MLA attention of GLM-4.7 Flash needs it twice per layer (wk_b 192x512x20, wv_b 512x256x20).
++// The generic path starts up to three kernels per slice (copy, q8_1 quantization, MMVQ), 20 to 60 starts per product for 20 heads;
++// before that was about 45 % of the time per token in decode. Here one kernel computes all slices, columns and rows with f32
++// activations (no q8_1 quantization). GGML_SYCL_MM3D_MAX_COLS = largest column count (tokens in the batch) for this path, default 8,
++// 0 = off (upstream path). GGML_SYCL_MM3D_ESIMD and GGML_SYCL_MM3D_THREADS: see below. All three are read in ggml_check_sycl.
++// this patch set: first hook in ggml_sycl_mul_mat, so it runs before the f16/bf16 nc path of upstream #34671 (which it never takes: q8_0 only).
++static bool ggml_sycl_mul_mat_3d_q8(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    const int max_cols = g_ggml_sycl_mm3d_max_cols;
++    if (max_cols <= 0 || dst->op != GGML_OP_MUL_MAT) {
++        return false;
++    }
++    if (src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
++        return false;
++    }
++    if (src0->ne[2] < 2 || src0->ne[3] != 1 || src1->ne[2] != src0->ne[2] || src1->ne[3] != 1 || src1->ne[1] > max_cols) {
++        return false;
++    }
++    if (src0->ne[0] % QK8_0 != 0 || src1->ne[0] != src0->ne[0] || src1->nb[0] != sizeof(float) ||
++        !ggml_is_contiguous(src0) || !ggml_is_contiguous(dst) || ggml_backend_buffer_is_sycl_split(src0->buffer)) {
++        return false;
++    }
++    if (dst->ne[0] != src0->ne[1] || dst->ne[1] != src1->ne[1] || dst->ne[2] != src0->ne[2] || dst->ne[3] != 1) {
++        return false;
++    }
++    const ggml_tensor_extra_gpu * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
++    if (extra && extra->optimized_feature.reorder) {
++        return false;   // this kernel does not know the reordered layout
++    }
++    static bool gemeldet = false;
++    if (!gemeldet) {
++        gemeldet = true;
++        GGML_LOG_INFO("%s: [mm3d] enabled: q8_0 slices=%d rows=%d k=%d cols=%d max_cols=%d\n", __func__, (int) src0->ne[2],
++                      (int) src0->ne[1], (int) src0->ne[0], (int) src1->ne[1], max_cols);
++    }
++    const size_t nrows = (size_t) src0->ne[1];
++    const size_t ncols = (size_t) src1->ne[1];
++    const size_t nsl   = (size_t) src0->ne[2];
++    const int    nblk  = (int) (src0->ne[0] / QK8_0);
++    const size_t xnb1  = src1->nb[1];
++    const size_t xnb2  = src1->nb[2];
++    const block_q8_0 * w = (const block_q8_0 *) src0->data;
++    const char *       x = (const char *) src1->data;
++    float *            y = (float *) dst->data;
++    queue_ptr stream = ctx.stream();
++#ifdef GGML_SYCL_DMMV_HAS_ESIMD
++    // ESIMD kernel with several rows per thread. Measured (our previous build): the time depends on the number of
++    // threads, best around 1280 (GGML_SYCL_MM3D_THREADS); the rows per thread (1 to 16) follow from it. GGML_SYCL_MM3D_ESIMD fixes
++    // them (1, 2, 4, 8, 16), 0 takes the plain kernel below, -1 (default) = automatic. Needs GGML_SYCL_ENABLE_ESIMD=1.
++    const int mm3d_esimd   = g_ggml_sycl_mm3d_esimd;
++    const int mm3d_threads = g_ggml_sycl_mm3d_threads;
++    if (mm3d_esimd != 0 && g_ggml_sycl_enable_esimd) {
++        int rpt = mm3d_esimd;
++        if (rpt < 0) {
++            rpt = 1;
++            while (rpt < 16 && (nsl * ncols * nrows) / (size_t) rpt > (size_t) std::max(1, mm3d_threads)) {
++                rpt *= 2;
++            }
++        }
++        SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_mm3d_q8_0_esimd(w, x, y, nsl, ncols, nrows, nblk, xnb1, xnb2, rpt, stream)));
++        return true;
++    }
++#endif
++    SYCL_CHECK(CHECK_TRY_ERROR(stream->parallel_for(sycl::range<1>(nsl * ncols * nrows), [=](sycl::id<1> idx) {
++        const size_t i = idx[0];
++        const size_t r = i % nrows;
++        const size_t c = (i / nrows) % ncols;
++        const size_t sl = i / (nrows * ncols);
++        const block_q8_0 * wr = w + (sl * nrows + r) * (size_t) nblk;
++        const float * xv = (const float *) (x + c * xnb1 + sl * xnb2);
++        float acc = 0.0f;
++        for (int b = 0; b < nblk; ++b) {
++            const float d = (float) wr[b].d;
++            float t = 0.0f;
++            for (int j = 0; j < QK8_0; ++j) {
++                t += (float) wr[b].qs[j] * xv[b * QK8_0 + j];
++            }
++            acc += d * t;
++        }
++        y[i] = acc;
++    })));
++    return true;
++}
++
+ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
+ 
++    // slice product in one kernel (only with GGML_SYCL_MM3D_MAX_COLS > 0); first hook, before #34671's nc path
++    if (ggml_sycl_mul_mat_3d_q8(ctx, src0, src1, dst)) {
++        return;
++    }
++
+     // Handle HADAMARAD hint given from further up the pipeline and pass it to the correct
+     // kernel.
+     //
+diff --git a/ggml/src/ggml-sycl/topk-moe.cpp b/ggml/src/ggml-sycl/topk-moe.cpp
+index 04d4836d1..04578550c 100644
+--- a/ggml/src/ggml-sycl/topk-moe.cpp
++++ b/ggml/src/ggml-sycl/topk-moe.cpp
+@@ -87,8 +87,11 @@ static inline void sigmoid_warp_inplace(float (&vals)[experts_per_thread], const
+     It is intended as a fusion of the softmax->top-k->get_rows pipeline for MoE models.
+     One sub-group handles one row/token, mirroring topk_moe_cuda's one-warp-per-row layout.
+ */
++// bias != nullptr = selection bias (GLM-4.7 Flash, DeepSeek V3): experts are selected by probability + bias,
++// the weight output is the probability without the bias (like get_rows on the unshifted values in the unfused path).
+ template <int n_experts>
+ static void topk_moe_kernel(const float * __restrict__ logits,
++                            const float * __restrict__ bias,
+                             float * __restrict__       weights,
+                             int32_t * __restrict__     ids,
+                             const int                  n_rows,
+@@ -137,6 +140,19 @@ static void topk_moe_kernel(const float * __restrict__ logits,
+         }
+     }
+ 
++    // selection values: probability plus bias (same as wt without a bias)
++    // with a bias the empty lanes (n_experts < WARP_SIZE: 1/2/4/8 experts at warp size 16) get -inf.
++    // Sigmoid and softmax leave 0 in them, which is harmless upstream (valid probabilities are >= 0 and a tie goes to the lower,
++    // valid index), but probability plus bias can be negative, and then an empty lane won the argmax (expert id >= n_experts,
++    // weight 0). Without a bias sel stays exactly wt (upstream).
++    float sel[experts_per_thread];
++#pragma unroll
++    for (int i = 0; i < experts_per_thread; i++) {
++        const int expert = lane + i * WARP_SIZE;
++        const bool da    = n_experts % WARP_SIZE == 0 || expert < n_experts;
++        sel[i]           = (bias != nullptr) ? (da ? wt[i] + bias[expert] : -INFINITY) : wt[i];
++    }
++
+     // each thread now holds either a portion of the softmax distribution or the raw logits. Do the
+     // argmax reduce over n_expert_used, each time marking the selected expert as -inf to exclude it
+     // from the next iteration.
+@@ -150,37 +166,42 @@ static void topk_moe_kernel(const float * __restrict__ logits,
+ 
+     const sycl::sub_group sg = item_ct1.get_sub_group();
+ 
++    // the argmax runs on sel (probability + bias); weight output and norm sum use wt (probability alone)
+     for (int k = 0; k < n_expert_used; k++) {
+-        float max_val    = wt[0];
++        float max_val    = sel[0];
++        float max_w      = wt[0];
+         int   max_expert = lane;
+ #pragma unroll
+         for (int i = 1; i < experts_per_thread; i++) {
+             const int expert = lane + i * WARP_SIZE;
+-            if ((n_experts % WARP_SIZE == 0 || expert < n_experts) && wt[i] > max_val) {
+-                max_val    = wt[i];
++            if ((n_experts % WARP_SIZE == 0 || expert < n_experts) && sel[i] > max_val) {
++                max_val    = sel[i];
++                max_w      = wt[i];
+                 max_expert = expert;
+             }
+         }
+ #pragma unroll
+         for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
+             const float val    = dpct::permute_sub_group_by_xor(sg, max_val, mask);
++            const float w      = dpct::permute_sub_group_by_xor(sg, max_w, mask);
+             const int   expert = dpct::permute_sub_group_by_xor(sg, max_expert, mask);
+             if (val > max_val || (val == max_val && expert < max_expert)) {
+                 max_val    = val;
++                max_w      = w;
+                 max_expert = expert;
+             }
+         }
+ 
+         if ((max_expert & (WARP_SIZE - 1)) == lane) {
+-            wt[max_expert / WARP_SIZE] = -INFINITY;
++            sel[max_expert / WARP_SIZE] = -INFINITY;
+         }
+         if ((k & (WARP_SIZE - 1)) == lane) {
+-            output_weights[k / WARP_SIZE] = max_val;
++            output_weights[k / WARP_SIZE] = max_w;
+         }
+         if ((max_expert & (WARP_SIZE - 1)) == lane) {
+             ids[k] = max_expert;
+             if (config.with_norm) {
+-                wt_sum += max_val;
++                wt_sum += max_w;
+             }
+         }
+     }
+@@ -208,14 +229,15 @@ static void topk_moe_kernel(const float * __restrict__ logits,
+     }
+ }
+ 
++// bias: selection bias with one float per expert, nullptr = upstream behaviour
+ template <int n_experts>
+-static void launch_topk_moe(queue_ptr stream, const float * logits, float * weights, int32_t * ids, int n_rows,
++static void launch_topk_moe(queue_ptr stream, const float * logits, const float * bias, float * weights, int32_t * ids, int n_rows,
+                             int n_expert_used, float clamp_val, float scale_val, const topk_moe_config & config) {
+     const sycl::range<1> block_dims(WARP_SIZE);
+     const sycl::range<1> block_nums(n_rows);
+     stream->parallel_for(sycl::nd_range<1>(block_nums * block_dims, block_dims),
+                          [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+-                             topk_moe_kernel<n_experts>(logits, weights, ids, n_rows, n_expert_used, clamp_val,
++                             topk_moe_kernel<n_experts>(logits, bias, weights, ids, n_rows, n_expert_used, clamp_val,
+                                                         scale_val, config);
+                              GGML_UNUSED(item_ct1);
+                          });
+@@ -227,7 +249,8 @@ static void ggml_sycl_op_topk_moe(ggml_backend_sycl_context &     ctx,
+                                   ggml_tensor *                   ids,
+                                   const ggml_tensor *             clamp,
+                                   const ggml_tensor *             scale,
+-                                  const ggml_sycl_topk_moe_args & args) {
++                                  const ggml_sycl_topk_moe_args & args,
++                                  const ggml_tensor *             bias = nullptr) {
+     GGML_ASSERT(logits->type  == GGML_TYPE_F32);
+     GGML_ASSERT(weights->type == GGML_TYPE_F32);
+     GGML_ASSERT(ids->type     == GGML_TYPE_I32);
+@@ -239,6 +262,7 @@ static void ggml_sycl_op_topk_moe(ggml_backend_sycl_context &     ctx,
+     GGML_ASSERT(ids->nb[1] / ggml_type_size(ids->type) == (size_t) n_experts);
+ 
+     const float * logits_d  = (const float *) logits->data;
++    const float * bias_d    = bias ? (const float *) bias->data : nullptr;
+     float *       weights_d = (float *) weights->data;
+     int32_t *     ids_d     = (int32_t *) ids->data;
+ 
+@@ -254,45 +278,46 @@ static void ggml_sycl_op_topk_moe(ggml_backend_sycl_context &     ctx,
+     queue_ptr stream = ctx.stream();
+     ggml_sycl_set_device(ctx.device);
+ 
++    // every launch passes bias_d
+     switch (n_experts) {
+         case 1:
+-            launch_topk_moe<1>(stream, logits_d, weights_d, ids_d, n_rows, n_expert_used, clamp_val, scale_val,
++            launch_topk_moe<1>(stream, logits_d, bias_d, weights_d, ids_d, n_rows, n_expert_used, clamp_val, scale_val,
+                                config);
+             break;
+         case 2:
+-            launch_topk_moe<2>(stream, logits_d, weights_d, ids_d, n_rows, n_expert_used, clamp_val, scale_val,
++            launch_topk_moe<2>(stream, logits_d, bias_d, weights_d, ids_d, n_rows, n_expert_used, clamp_val, scale_val,
+                                config);
+             break;
+         case 4:
+-            launch_topk_moe<4>(stream, logits_d, weights_d, ids_d, n_rows, n_expert_used, clamp_val, scale_val,
++            launch_topk_moe<4>(stream, logits_d, bias_d, weights_d, ids_d, n_rows, n_expert_used, clamp_val, scale_val,
+                                config);
+             break;
+         case 8:
+-            launch_topk_moe<8>(stream, logits_d, weights_d, ids_d, n_rows, n_expert_used, clamp_val, scale_val,
++            launch_topk_moe<8>(stream, logits_d, bias_d, weights_d, ids_d, n_rows, n_expert_used, clamp_val, scale_val,
+                                config);
+             break;
+         case 16:
+-            launch_topk_moe<16>(stream, logits_d, weights_d, ids_d, n_rows, n_expert_used, clamp_val, scale_val,
++            launch_topk_moe<16>(stream, logits_d, bias_d, weights_d, ids_d, n_rows, n_expert_used, clamp_val, scale_val,
+                                 config);
+             break;
+         case 32:
+-            launch_topk_moe<32>(stream, logits_d, weights_d, ids_d, n_rows, n_expert_used, clamp_val, scale_val,
++            launch_topk_moe<32>(stream, logits_d, bias_d, weights_d, ids_d, n_rows, n_expert_used, clamp_val, scale_val,
+                                 config);
+             break;
+         case 64:
+-            launch_topk_moe<64>(stream, logits_d, weights_d, ids_d, n_rows, n_expert_used, clamp_val, scale_val,
++            launch_topk_moe<64>(stream, logits_d, bias_d, weights_d, ids_d, n_rows, n_expert_used, clamp_val, scale_val,
+                                 config);
+             break;
+         case 128:
+-            launch_topk_moe<128>(stream, logits_d, weights_d, ids_d, n_rows, n_expert_used, clamp_val, scale_val,
++            launch_topk_moe<128>(stream, logits_d, bias_d, weights_d, ids_d, n_rows, n_expert_used, clamp_val, scale_val,
+                                  config);
+             break;
+         case 256:
+-            launch_topk_moe<256>(stream, logits_d, weights_d, ids_d, n_rows, n_expert_used, clamp_val, scale_val,
++            launch_topk_moe<256>(stream, logits_d, bias_d, weights_d, ids_d, n_rows, n_expert_used, clamp_val, scale_val,
+                                  config);
+             break;
+         case 512:
+-            launch_topk_moe<512>(stream, logits_d, weights_d, ids_d, n_rows, n_expert_used, clamp_val, scale_val,
++            launch_topk_moe<512>(stream, logits_d, bias_d, weights_d, ids_d, n_rows, n_expert_used, clamp_val, scale_val,
+                                  config);
+             break;
+         default:
+@@ -568,9 +593,26 @@ int ggml_sycl_fuse_topk_moe(ggml_backend_sycl_context & ctx, ggml_cgraph * cgrap
+         return 0;
+     }
+ 
+-    // this kernel implements the no-bias path only; decline anything with a routing bias
++    // selection bias only with GGML_SYCL_TOPK_BIAS=1 (default, read in ggml_check_sycl; 0 = as upstream: not
++    // fused), only sigmoid/softmax before the selection, bias as a contiguous f32 vector with one value per expert
++    const int topk_bias = g_ggml_sycl_topk_bias;
++    const ggml_tensor * bias = nullptr;
+     if (args.prob_bias) {
+-        return 0;
++        if (!topk_bias || args.delayed_softmax || i + 2 >= cgraph->n_nodes) {
++            return 0;
++        }
++        const ggml_tensor * add = cgraph->nodes[i + 2];
++        bias = add->src[1];
++        if (add->op != GGML_OP_ADD || !bias || bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) ||
++            ggml_nelements(bias) != node->src[0]->ne[0] || add->src[0]->type != GGML_TYPE_F32 ||
++            bias->ne[0] != node->src[0]->ne[0] || !ggml_are_same_shape(add, add->src[0])) {   // shape [n_expert], ADD without a reshape
++            return 0;
++        }
++        static bool gemeldet = false;
++        if (!gemeldet) {
++            gemeldet = true;
++            GGML_LOG_INFO("%s: [topk-bias] enabled: fused top-k with selection bias, n_expert=%d\n", __func__, (int) ggml_nelements(bias));
++        }
+     }
+ 
+     const ggml_tensor * logits  = node->src[0];
+@@ -584,9 +626,15 @@ int ggml_sycl_fuse_topk_moe(ggml_backend_sycl_context & ctx, ggml_cgraph * cgrap
+ 
+     if (!args.delayed_softmax) {
+         const ggml_op gating_op = args.sigmoid ? GGML_OP_UNARY : GGML_OP_SOFT_MAX;
+-        ops.insert(ops.end(), { gating_op, GGML_OP_RESHAPE, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS });
+-        out_nodes[0] = i + 3;
+-        ids          = cgraph->nodes[i + 3];
++        if (bias) {   // the bias ADD sits between RESHAPE and ARGSORT, ids move one node back
++            ops.insert(ops.end(), { gating_op, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS });
++            out_nodes[0] = i + 4;
++            ids          = cgraph->nodes[i + 4];
++        } else {
++            ops.insert(ops.end(), { gating_op, GGML_OP_RESHAPE, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS });
++            out_nodes[0] = i + 3;
++            ids          = cgraph->nodes[i + 3];
++        }
+ 
+         if (args.norm) {
+             ops.insert(ops.end(), { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_RESHAPE });
+@@ -603,7 +651,7 @@ int ggml_sycl_fuse_topk_moe(ggml_backend_sycl_context & ctx, ggml_cgraph * cgrap
+         if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
+             ggml_sycl_should_use_topk_moe(node, weights, logits, ids) &&
+             ggml_sycl_check_fusion_memory_ranges(cgraph, i, (int) ops.size(), out_nodes, 2, /*is_topk_moe=*/true)) {
+-            ggml_sycl_op_topk_moe(ctx, logits, weights, ids, clamp, scale, args);
++            ggml_sycl_op_topk_moe(ctx, logits, weights, ids, clamp, scale, args, bias);
+             return (int) ops.size() - 1;
+         }
+     } else if (!args.norm && !args.prob_bias) {
+diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
+index 8dac3f343..0fb078f23 100644
+--- a/tests/test-backend-ops/attention.cpp
++++ b/tests/test-backend-ops/attention.cpp
+@@ -2050,6 +2050,14 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+     test_cases.emplace_back(new test_flash_attn_ext(192, 128, 8, {8, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, 512, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
+ 
++    // GLM-4.7 Flash decode through the zero-copy MKL route: 20 Q heads on one K head, V a view of K,
++    // 1..4 query tokens from GGML_SYCL_MLA_DECODE_MIN_KV = 256 on (255 and 5 tokens: outside the route, for comparison)
++    for (int64_t kv : {255, 256, 4096, 16384, 65536}) {
++        for (int nb : {1, 2, 4, 5}) {
++            test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
++        }
++    }
++
+     // FLASH_ATTN_EXT decode with more q heads per kv head than one workgroup's rows (MLA with 128 heads; large GQA)
+     for (int kv : { 113, 512, 4096 }) {
+         test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {128, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
+@@ -2184,6 +2192,13 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+         }
+     }
+ 
++    // GLM-4.7 Flash decode on the zero-copy MKL route (one and two query tokens, 83968 = 82K context)
++    for (int64_t kv : {8192, 32768, 83968}) {
++        for (int nb : {1, 2}) {
++            test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
++        }
++    }
++
+     // Sparse flash attention (n_kv_max hint) decode across KV depths.
+     // Shapes: 576/512 DeepSeek MLA, 512/512 DeepSeek-V4/GLM-5.2, 256/256 gqa12 Qwen QSA.
+     for (int64_t kv : {4096, 16384, 32768}) {
+diff --git a/tests/test-backend-ops/fusion.cpp b/tests/test-backend-ops/fusion.cpp
+index 82736491a..84f2d5e3b 100644
+--- a/tests/test-backend-ops/fusion.cpp
++++ b/tests/test-backend-ops/fusion.cpp
+@@ -3051,6 +3051,30 @@ struct test_topk_moe : public test_case {
+     }
+ };
+ 
++// test_topk_moe with negative selection scores: after the upstream initialisation the bias of every
++// expert is lowered by sel_shift, so probs + bias is below zero for all experts, while the probs (and with them the weights and
++// the order of the experts) stay as they are. With fewer experts than the SYCL warp size (16) the fused kernel has empty lanes;
++// they must never win the selection (before the fix they held 0 and gave expert ids >= n_expert with weight 0).
++struct test_topk_moe_neg_sel : public test_topk_moe {
++    const float sel_shift;
++
++    test_topk_moe_neg_sel(std::array<int64_t, 4> ne, int n_expert_used, bool with_norm, MoeGatingFunc gating_func, float scale_w,
++                          float sel_shift)
++        : test_topk_moe(ne, n_expert_used, with_norm, /*bias_probs=*/true, gating_func, scale_w), sel_shift(sel_shift) {}
++
++    std::string vars() override { return test_topk_moe::vars() + "," + VAR_TO_STR(sel_shift); }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        test_topk_moe::initialize_tensors(ctx);
++        std::vector<float> bias(ggml_nelements(exp_probs_b));
++        ggml_backend_tensor_get(exp_probs_b, bias.data(), 0, ggml_nbytes(exp_probs_b));
++        for (float & v : bias) {
++            v -= sel_shift;
++        }
++        ggml_backend_tensor_set(exp_probs_b, bias.data(), 0, ggml_nbytes(exp_probs_b));
++    }
++};
++
+ struct test_moe_reduce : public test_case {
+     const int64_t n_embd;
+     const int64_t n_expert_used;
+@@ -4893,6 +4917,27 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+     test_cases.emplace_back(new test_topk_moe({384, 1, 1, 1}, 6, true, true, GATING_FUNC_SQRT_SOFTPLUS, 1.5f, 1, true)); // DeepSeek-V4.1
+     test_cases.emplace_back(new test_topk_moe({128, 1, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, 8.0f, 1, true)); // Inkling 2 Mini
+ 
++    // fused top-k with a selection bias (GGML_SYCL_TOPK_BIAS): GLM-4.7 Flash (64 experts, 4 used, sigmoid,
++    // norm, scale 1.8) at decode, MTP verify and prompt sizes; the bias without norm and scale; 128 experts with 6 and 8 used
++    for (int64_t n_tok : {1, 2, 22}) {
++        test_cases.emplace_back(new test_topk_moe({64, n_tok, 1, 1}, 4, true, true, GATING_FUNC_SIGMOID, 1.8f));
++    }
++    test_cases.emplace_back(new test_topk_moe({64, 22, 1, 1}, 4, false, true, GATING_FUNC_SIGMOID, 0.0f));
++    test_cases.emplace_back(new test_topk_moe({64, 22, 1, 1}, 4, true, true, GATING_FUNC_SOFTMAX, 0.0f));
++    for (int k : {6, 8}) {
++        for (int64_t n_tok : {1, 4}) {
++            test_cases.emplace_back(new test_topk_moe({128, n_tok, 1, 1}, k, true, true, GATING_FUNC_SIGMOID, 2.5f));
++        }
++    }
++    // negative selection scores (probs + bias < 0 for every expert): 1, 2, 4 and 8 experts leave empty
++    // lanes in the fused kernel (warp size 16), 64 experts none (control); the weights come from the probs alone
++    test_cases.emplace_back(new test_topk_moe_neg_sel({8, 22, 1, 1}, 4, true,  GATING_FUNC_SIGMOID, 1.8f, 1.0f));
++    test_cases.emplace_back(new test_topk_moe_neg_sel({8, 22, 1, 1}, 4, false, GATING_FUNC_SOFTMAX, 0.0f, 1.0f));
++    test_cases.emplace_back(new test_topk_moe_neg_sel({4,  5, 1, 1}, 2, true,  GATING_FUNC_SIGMOID, 0.0f, 1.0f));
++    test_cases.emplace_back(new test_topk_moe_neg_sel({2,  3, 1, 1}, 1, false, GATING_FUNC_SIGMOID, 0.0f, 1.0f));
++    test_cases.emplace_back(new test_topk_moe_neg_sel({1,  3, 1, 1}, 1, false, GATING_FUNC_SIGMOID, 0.0f, 1.0f));
++    test_cases.emplace_back(new test_topk_moe_neg_sel({64, 22, 1, 1}, 4, true, GATING_FUNC_SIGMOID, 1.8f, 1.0f));
++
+     // Cover the supported boundaries, common k = 8 shapes, interleaved views and adds, and k = 16 fallback.
+     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
+     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128));
+diff --git a/tests/test-backend-ops/gemm.cpp b/tests/test-backend-ops/gemm.cpp
+index fae813b14..3e608618f 100644
+--- a/tests/test-backend-ops/gemm.cpp
++++ b/tests/test-backend-ops/gemm.cpp
+@@ -239,6 +239,57 @@ struct test_mul_mat : public test_case {
+     }
+ };
+ 
++// slice product as in the MLA attention: a = q8_0 (k, m, bs), b = f32 (k, n, bs) as a permuted view of
++// (k, bs, n), so not contiguous (for n == 1 with swapped strides as in GLM-4.7 Flash); from our previous build
++struct test_mul_mat_3d_perm : public test_case {
++    const ggml_type type_a;
++    const int64_t m, n, k, bs;
++
++    std::string vars() override { return VARS_TO_STR5(type_a, m, n, k, bs); }
++    double max_nmse_err() override { return 5e-4; }
++    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MUL_MAT_3D_PERM"; }
++
++    test_mul_mat_3d_perm(ggml_type type_a, int64_t m, int64_t n, int64_t k, int64_t bs) : type_a(type_a), m(m), n(n), k(k), bs(bs) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * a  = ggml_new_tensor_3d(ctx, type_a, k, m, bs);
++        ggml_tensor * b0 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, bs, n);
++        ggml_set_name(a, "a");
++        ggml_set_name(b0, "b0");
++        ggml_tensor * b = ggml_permute(ctx, b0, 0, 2, 1, 3);
++        ggml_set_name(b, "b_permuted");
++        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
++// MUL_MAT with a permuted f16/bf16 src0 (k, m, bs) and one column: upstream #34671 sends it to
++// ggml_sycl_mul_mat_vec_nc; the MM3D hook runs first in ggml_sycl_mul_mat and has to leave it alone (it takes q8_0 only).
++// b stays contiguous, so the f16 case does not take the p021 branch (both permuted).
++struct test_mul_mat_perm_a : public test_case {
++    const ggml_type type_a;
++    const int64_t m, n, k, bs;
++
++    std::string vars() override { return VARS_TO_STR5(type_a, m, n, k, bs); }
++    double max_nmse_err() override { return 5e-4; }
++    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MUL_MAT_PERM_A"; }
++
++    test_mul_mat_perm_a(ggml_type type_a, int64_t m, int64_t n, int64_t k, int64_t bs) : type_a(type_a), m(m), n(n), k(k), bs(bs) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * a0 = ggml_new_tensor_3d(ctx, type_a, k, bs, m);
++        ggml_set_name(a0, "a0");
++        ggml_tensor * a = ggml_permute(ctx, a0, 0, 2, 1, 3);
++        ggml_set_name(a, "a_permuted");
++        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n, bs);
++        ggml_set_name(b, "b");
++        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
+ // MUL_MAT with the result type set by ggml_set_compute_type, then changed by ggml_set_type if set_type is given
+ struct test_mul_mat_compute_type : public test_mul_mat {
+     const ggml_type type_dst;
+@@ -1159,6 +1210,22 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+ 
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
++    // shapes of the MLA attention of GLM-4.7 Flash (wk_b, wv_b), 1 to 9 columns (9 is above
++    // GGML_SYCL_MM3D_MAX_COLS = 8: upstream path), with contiguous and permuted activations, plus a small odd shape
++    for (int n : {1, 2, 3, 4, 8, 9}) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512, n, 192, {20, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, n, 512, {20, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat_3d_perm(GGML_TYPE_Q8_0, 512, n, 192, 20));
++        test_cases.emplace_back(new test_mul_mat_3d_perm(GGML_TYPE_Q8_0, 256, n, 512, 20));
++    }
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 37, 3, 96, {7, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat_3d_perm(GGML_TYPE_Q8_0, 37, 5, 96, 3));
++    // permuted f16/bf16 src0 with one column (nc path of #34671) behind the MM3D hook
++    for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
++        test_cases.emplace_back(new test_mul_mat_perm_a(type_a, 128, 1, 64, 8));
++        test_cases.emplace_back(new test_mul_mat_perm_a(type_a, 512, 1, 576, 20));
++        test_cases.emplace_back(new test_mul_mat_perm_a(type_a, 37, 1, 96, 3));
++    }
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
+ 
+ 
+@@ -1988,6 +2055,12 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 2048, 512, k, {1, 1}, {1, 1}));
+     }
+ 
++    // timing of the slice products of the MLA attention (wk_b, wv_b)
++    for (int n : {1, 2, 4}) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512, n, 192, {20, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, n, 512, {20, 1}, {1, 1}));
++    }
++
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 16416, 1, 128, {8,  1}, {4, 1}, {0, 2, 1, 3}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 128, 1, 16416, {8,  1}, {4, 1}, {0, 1, 2, 3}, 2*16416));
+ 
