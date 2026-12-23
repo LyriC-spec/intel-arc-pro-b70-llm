@@ -18,6 +18,10 @@ paarweisen Vergleich 3,71 Sekunden früher bereit. Bei geladenem Modell und 86.0
 Eingabetoken kam das erste Token 0,30 Sekunden früher. Beide Werte sind Mediane aus sechs Paaren.
 [Messdaten](benchmarks/qwen4-ple-usb4/runs.csv) · [Einstellungen](benchmarks/qwen4-ple-usb4/README.md#hardware-build-and-model)
 
+[Qwen4 auf einer B70](docs/qwen4-expert-offloading.md) lief mit der PLE-Tabelle
+im RAM und allen Experten auf der Karte. Als wir die Experten aller 41 Schichten
+auf die CPU verlagerten, sank die Ausgabe von 73,9 auf 38,8 Token/s.
+
 **Zu den Patches:** Alle Zahlen sind als „Upstream“ (mit normalem llama.cpp nachstellbar)
 oder „gepatcht“ gekennzeichnet. Mit aktuellem llama.cpp braucht keines der Modelle hier einen
 Patch, um zu laufen, und den meisten bringt einer nichts. Ausnahmen sind GLM-4.7 Flash

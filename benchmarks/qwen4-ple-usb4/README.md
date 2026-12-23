@@ -62,6 +62,8 @@ The [worker](worker.py) contains the full server flags and request body. The key
 
 No MTP. Temperature 1.0, top-p 0.95, top-k 20, min-p 0.0, seed 42. Each isolated server saw one GPU. We bypassed the router and sent only one request at a time.
 
+The [single-card test from 7 December](../../docs/qwen4-expert-offloading.md) shows what happened when we moved the experts of 10, 20 or all 41 Qwen4 layers to the CPU.
+
 ## Timing
 
 - **Startup** uses fresh server processes on awake GPUs. We read both shards once before the startup series and warmed each device with an unmeasured start. File cache residency was uncontrolled. The timer runs from process launch until a successful health check, polled at 100 ms intervals. It excludes enclosure wake, file priming and container creation.

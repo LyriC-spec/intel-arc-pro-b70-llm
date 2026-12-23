@@ -19,6 +19,10 @@ The 80 Gbit/s port saved 3.71 seconds per server start and 0.30 seconds to the f
 token with 86,000 input tokens on a loaded model (median paired savings).
 [Raw measurements](benchmarks/qwen4-ple-usb4/runs.csv) · [Settings](benchmarks/qwen4-ple-usb4/README.md#hardware-build-and-model)
 
+[How many Qwen4 expert layers fit on one B70?](docs/qwen4-expert-offloading.md)
+All 41 fit with the embedding table in host RAM. Moving the experts to the CPU
+reduced generation from 73.9 to 38.8 tok/s in our 7 December test.
+
 **Deutsche Kurzfassung:** [README.de.md](README.de.md)
 
 > **About patches.** Everything below either says "upstream" (what you can reproduce with
