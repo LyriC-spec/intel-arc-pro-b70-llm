@@ -9,8 +9,12 @@ long German texts.
   upstream PR #35496 (open at the time), which only touches IM2COL.
 
 Card: one Arc Pro B70 as an eGPU on a Ryzen mini PC (USB4). The link inside the enclosure ran
-at x2 there instead of x4; loading is slower that way, compute is not. Same runtime for both
-builds: compute runtime 26.35, IGC 2.41.5, oneAPI 2026.1.
+at x2 there instead of x4. That slows loading down, and it may cost Qwen4 some prompt speed,
+because part of that model stays in system RAM. Same runtime for both builds: compute runtime
+26.35, IGC 2.41.5, oneAPI 2026.1.
+
+What the link speed does is measured separately, on two other B70 cards:
+[USB4 at 40 and 80 Gbit/s](../benchmarks/b70-usb4-40-vs-80/README.md).
 
 ## llama-bench
 
