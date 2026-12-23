@@ -77,4 +77,13 @@ Set as environment variables.
 * The published files are that code, split by topic, with the comments translated to
   English. The split adds up to the same source, line by line, apart from comments and
   log texts.
-@@BAU@@
+* Both sets were built from these files on a clean `b13537` (icpx 2026.1, IGC 2.41.5) and run
+  on the card on 2026-12-23 with `test-backend-ops -b SYCL0`:
+  * fixes only: the 24 affected operations, three times each, all tests passed (3,190 per round)
+  * all nine: every operation except IM2COL and IM2COL_3D, 23,877 of 23,877 tests passed.
+    IM2COL to bf16 needs PR #35496, see above
+* Speed of the build with all nine patches, checked with Inkling 2 Mini and Muse Glimmer 1.5
+  in `llama-bench`: within 1 % of the table in [docs/benchmarks.md](../../../docs/benchmarks.md).
+* The upstream tests do not cover every case we fixed. We checked the rest (rows with gaps, the
+  affected SOFT_MAX widths) with our own test cases, which are not part of these files.
+* Not tested: other Intel GPUs, other compilers, single patches out of order.
