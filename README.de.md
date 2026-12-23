@@ -12,6 +12,12 @@ Mit den Expertengewichten der ersten acht Ornith-Schichten im RAM kam das erste
 Token nach 13,42 bzw. 8,40 Sekunden.
 [Messdaten](benchmarks/b70-usb4-40-vs-80/runs.csv) · [Einstellungen und Ablauf](benchmarks/b70-usb4-40-vs-80/method.md)
 
+**[Qwen4 mit der PLE-Tabelle im Arbeitsspeicher](benchmarks/qwen4-ple-usb4/README.md)** auf denselben beiden Karten.
+Alle Experten lagen im Grafikspeicher. Am 80-Gbit/s-Anschluss war der Server im
+paarweisen Vergleich 3,71 Sekunden früher bereit. Bei geladenem Modell und 86.000
+Eingabetoken kam das erste Token 0,30 Sekunden früher. Beide Werte sind Mediane aus sechs Paaren.
+[Messdaten](benchmarks/qwen4-ple-usb4/runs.csv) · [Einstellungen](benchmarks/qwen4-ple-usb4/README.md#hardware-build-and-model)
+
 **Zu den Patches:** Alle Zahlen sind als „Upstream“ (mit normalem llama.cpp nachstellbar)
 oder „gepatcht“ gekennzeichnet. Mit aktuellem llama.cpp braucht keines der Modelle hier einen
 Patch, um zu laufen, und den meisten bringt einer nichts. Ausnahmen sind GLM-4.7 Flash

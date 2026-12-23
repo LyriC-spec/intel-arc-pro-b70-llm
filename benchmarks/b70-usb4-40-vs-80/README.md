@@ -4,6 +4,8 @@
 
 [96 measurements as CSV](runs.csv) · [Settings, model hashes and test procedure](method.md) · [Run the analysis](summarize.py) · [Other B70 benchmarks](../../README.md)
 
+See also [Qwen4 with its per-layer embedding table in system RAM](../qwen4-ple-usb4/README.md) on the same two units.
+
 Measured on 23 December 2026 with two ASRock Arc Pro B70 32 GB cards in separate Aoostar AG03 enclosures. The rear port negotiated 40 Gbit/s (Thunderbolt 4), the front port 80 Gbit/s (Thunderbolt 5). We used llama.cpp b13537 with our v20 patches and SYCL. One GPU ran at a time. Both cards stayed in place, so differences can also reflect the two controllers, individual GPUs, cables or enclosures. We did not test a card in an internal slot.
 
 ## Copying data and starting Qwen3.8

@@ -14,6 +14,11 @@ Once loaded, it generated 24.68 vs 24.69 tok/s after 9,500 input tokens without 
 With expert weights from the first eight Ornith layers on the CPU, the first token arrived in 13.42 vs 8.40 s.
 [Raw measurements](benchmarks/b70-usb4-40-vs-80/runs.csv) · [Settings and reproduction](benchmarks/b70-usb4-40-vs-80/method.md)
 
+**[Qwen4 with its per-layer embedding table in host RAM](benchmarks/qwen4-ple-usb4/README.md)** on the same two B70 cards.
+The 80 Gbit/s port saved 3.71 seconds per server start and 0.30 seconds to the first
+token with 86,000 input tokens on a loaded model (median paired savings).
+[Raw measurements](benchmarks/qwen4-ple-usb4/runs.csv) · [Settings](benchmarks/qwen4-ple-usb4/README.md#hardware-build-and-model)
+
 **Deutsche Kurzfassung:** [README.de.md](README.de.md)
 
 > **About patches.** Everything below either says "upstream" (what you can reproduce with

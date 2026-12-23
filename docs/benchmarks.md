@@ -14,7 +14,8 @@ because part of that model stays in system RAM. Same runtime for both builds: co
 26.35, IGC 2.41.5, oneAPI 2026.1.
 
 What the link speed does is measured separately, on two other B70 cards:
-[USB4 at 40 and 80 Gbit/s](../benchmarks/b70-usb4-40-vs-80/README.md).
+[USB4 at 40 and 80 Gbit/s](../benchmarks/b70-usb4-40-vs-80/README.md) and
+[Qwen4 with its embedding table in host RAM](../benchmarks/qwen4-ple-usb4/README.md).
 
 ## llama-bench
 

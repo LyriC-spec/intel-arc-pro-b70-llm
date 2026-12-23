@@ -18,7 +18,7 @@ The ports use different controllers. Each card, enclosure and cable stayed on it
 ## Software and settings
 
 - Linux 7.0.0-48-generic, `xe`, Intel compute runtime 26.35.39758.10, IGC 2.41.5, Level Zero loader 1.32.0, IntelLLVM 2026.1.1.
-- Local patched build v20 based on llama.cpp b13537 (`3e09b6332`), SYCL backend. We used the same binary on both sides. The full patch set is private. The scripts document the workload and allow a fresh comparison with another compatible build. Absolute results can change between builds.
+- Local patched build v20 based on llama.cpp b13537 (`3e09b6332`), SYCL backend. We used the same binary on both sides. The [nine patches for b13537](../../patches/llama.cpp/b13537/README.md) are now public. The build also includes the separate IM2COL change linked there. The scripts document the workload and allow a fresh comparison with another compatible build. Absolute results can change between builds.
 - Server SHA-256 `69e1e38a7a1b162e5ea2f361506973ad420e335e10e2f51e66b74e645962a828`.
 - Qwen3.8 27B UD-Q5_K_M, 19,870,878,624 bytes, SHA-256 `e2771d4c10c6b77141552ea7a21631067271f17baf918f46a3cba78495f92e1e`.
 - Ornith 1.5 35B Q5_K_M, 25,347,532,544 bytes, SHA-256 `91df97de5845100e850b4b5ec5ff35695382020b880fad6f7f51787b3a953bd0`. The [MoE worker](moe.py) uses a 32,768-token context, no MTP and the same base options. Both arms processed 9,500 input tokens. Run once with all expert weights on the card and once with `--n-cpu-moe 8` (expert weights of the first **eight layers** on the CPU). On both GPUs the SYCL model buffer went from 23,573.06 to 19,145.06 MiB, and the mapped CPU buffers totaled 4,428 MiB. The placement policy is fixed. CPU work, transfers and scheduling can all affect timing.
