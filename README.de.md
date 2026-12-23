@@ -9,9 +9,15 @@ ausführliche Fassung ist englisch: [README.md](README.md).
 sind als „Upstream“ (mit normalem llama.cpp nachstellbar) oder „gepatcht“
 gekennzeichnet. Kurz: Mit aktuellem llama.cpp brauchen die meisten Modelle keine
 Patches mehr. Die Ausnahmen sind GLM-4.7 Flash (zwei- bis dreimal so schnell) und
-Inkling 2 Mini (läuft mit Upstream-SYCL gar nicht). Diese beiden Teile liegen als Diff
+Inkling 2 Mini (liest lange Texte schneller ein). Diese beiden Teile liegen als Diff
 gegen `b12809` unter [patches/llama.cpp/](patches/llama.cpp/), ohne Gewähr; der Rest
 bleibt privat. [docs/upstream-vs-patched.md](docs/upstream-vs-patched.md)
+
+**Korrektur (23.12.2026):** Hier stand, Inkling 2 Mini laufe mit Upstream-SYCL gar nicht.
+Das war ungenau und ist überholt: Ältere Stände rechneten die Attention auf der CPU und
+waren sehr langsam, seit #34061 (12.12.2026) läuft Inkling auch ohne unsere Patches auf der
+Karte. Mit `b13537` schreibt es etwa gleich schnell wie gepatcht, liest aber 25 % (9,5K) bis
+46 % (86K) langsamer ein.
 
 ## Das Wichtigste
 

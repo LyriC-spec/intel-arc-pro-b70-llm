@@ -30,9 +30,12 @@ values single runs. Decode = 200 tokens at temperature 0 after a ~105-token prom
 | Muse Glimmer 30B, DFlash | 48.3 / 37.8 / 40.5 | 46.0 / 38.1 / 41.2 | 1,255 / 1,119 | 1,231 / 1,097 | short decode −4.8 % |
 | Mistral Small 3.2 24B | 27.3 / 24.0 / – | 27.0 / 23.8 / – | – | – | ±2 % |
 | Nemotron 3.5 30B-A3B, no spec² | 107.1 / 101.5 / 69.4 | 110.0 / 104.3 / 70.5 | 2,460 / 2,133 | 2,470 / 2,138 | short/mid +2.8 % |
-| Inkling 2 Mini | **does not run** | runs | – | – | "runs at all" |
+| Inkling 2 Mini | attention on the CPU, not measured here³ | runs on the card | – | – | needed on `b12809`, see below for current upstream |
 
 ² Separate run the same day, against our next build.
+
+³ This row used to say "does not run", which was imprecise. It ran, but with attention
+on the CPU and therefore very slowly. Corrected 2026-12-23.
 
 **Reading:**
 
@@ -44,8 +47,32 @@ values single runs. Decode = 200 tokens at temperature 0 after a ~105-token prom
 * **Long context without speculation** gains a little (Ornith +12 %, Qwen +3.5 %) from
   our flash-attention kernel for head size 256.
 * **Inkling 2 Mini** needs flash attention with an indexed per-head bias. Upstream SYCL
-  reports it as unsupported (still in `b13024`), so attention would fall back to the
-  CPU: 4.2 tok/s decode before our patch, 43 after.
+  reported it as unsupported up to and including `b13024`, so attention fell back to the
+  CPU. Our November build without the patch decoded the large UD-Q8_K_XL file at 12–14 tok/s
+  short and 4.2 tok/s after a 9K prompt; with the finished patch it was 35 after 9K. (This
+  page used to say "4.2 before, 43 after"; the 43 was the smaller Q4 file, so the two did not
+  compare.) **Upstream now supports this itself**, see the next section.
+
+## Inkling 2 Mini on current upstream
+
+Upstream SYCL supports the indexed bias since #34061 (merged 2026-12-12) and has its own
+Inkling 2 graph fusions since #34401 (merged 2026-12-16). Thanks to the authors.
+
+Measured 2026-12-20 on one card, plain `b13537` against our build of that time (`b13085` +
+patches). UD-Q4_K_XL, 256K context, f16 KV, DSpark n-max 2, temperature 1.0, 2 starts per
+build, tok/s:
+
+| | Upstream `b13537` | Patched `b13085` | Upstream vs patched |
+|---|---:|---:|---:|
+| Prefill ~9.5K | 952 | 1,268 | −25 % |
+| Prefill ~86K | 502 | 931 | −46 % |
+| Decode short | 58.0 | 56.1 | +3 % |
+| Decode after ~9.5K | 56.6 | 52.8 | +7 % |
+| Decode at ~86K | 44.6 | 46.6 | −4 % |
+
+So **you do not need our patch to run Inkling 2 on this card any more.** Decode is
+close (−4 to +7 %); our build reads prompts faster. The published `inkling2-sycl.patch`
+is for `b12809` only, the patched build in this table is newer and not published.
 
 ## What the patches do (one sentence each)
 
@@ -58,7 +85,7 @@ values single runs. Decode = 200 tokens at temperature 0 after a ~105-token prom
 | ESIMD MoE decode | ESIMD kernel for single-token MoE decode. | +2 to +4 % | `glm47-sycl.patch` |
 | XMX flash attention, head 256 | Matrix-engine flash-attention kernel for one query token at ≥ 64K KV, f16 KV only. | Ornith long decode +13 %, Qwen without MTP +5 % | no |
 | Deterministic oneDNN | Puts oneDNN into deterministic mode. | No cost. Without it, two identical runs at 83K produced different texts | no |
-| Inkling support | Flash attention with indexed per-head bias, NVFP4 experts in the XMX GEMM, fused graph chains. | runs at all; chains +4–8 % prefill, +11–15 % decode | `inkling2-sycl.patch` (on top of the GLM patch) |
+| Inkling support | Flash attention with indexed per-head bias, NVFP4 experts in the XMX GEMM, fused graph chains. | on `b12809`: attention on the card instead of the CPU; chains +4–8 % prefill, +11–15 % decode | `inkling2-sycl.patch` (on top of the GLM patch) |
 
 The published patches were cut out of the measured build and compile on `b12809`; the
 split patches themselves were not re-measured on the card. Details and switches:

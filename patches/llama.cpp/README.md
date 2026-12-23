@@ -7,7 +7,7 @@ is not published; its effect on current llama.cpp is small (see
 | File | What it does | Applies to |
 |---|---|---|
 | [glm47-sycl.patch](glm47-sycl.patch) | fast decode for GLM-4.7 Flash (MLA attention, MoE) | b12809; also b13024 |
-| [inkling2-sycl.patch](inkling2-sycl.patch) | runs Inkling 2 attention on the card at all, plus graph fusions | b12809 **after** glm47-sycl.patch |
+| [inkling2-sycl.patch](inkling2-sycl.patch) | on b12809: Inkling 2 attention on the card instead of the CPU, plus graph fusions | b12809 **after** glm47-sycl.patch; **not needed to run Inkling 2 on current upstream** |
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
@@ -93,10 +93,14 @@ own on the card.
 ## inkling2-sycl.patch
 
 Inkling 2 adds a relative-position bias to the attention through
-`ggml_flash_attn_ext_add_indexed_bias` (upstream #32740). Upstream SYCL does not
-accept flash attention with an indexed bias (still the case in b13024), so the
-attention of every layer runs on the CPU and the KV cache is copied to the host on
-every step. With this patch it runs on the card.
+`ggml_flash_attn_ext_add_indexed_bias` (upstream #32740). On b12809, and still on b13024,
+upstream SYCL does not accept flash attention with an indexed bias, so the attention of
+every layer runs on the CPU and the KV cache is copied to the host on every step. With
+this patch it runs on the card.
+
+**Update 2026-12-23:** upstream supports this itself since #34061 (merged 2026-12-12), and
+has its own Inkling 2 fusions since #34401. See
+[the comparison](../../docs/upstream-vs-patched.md#inkling-2-mini-on-current-upstream).
 
 * indexed bias inside the MKL softmax (prompt processing), otherwise through a dense
   per-head mask built in a pool buffer

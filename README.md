@@ -15,9 +15,14 @@ what went wrong.
 > (our build), and [docs/upstream-vs-patched.md](docs/upstream-vs-patched.md) shows
 > the difference per model. Short version: on a current llama.cpp **most models need
 > no patches at all**. The two exceptions, **GLM-4.7 Flash** (2–3× faster decode) and
-> **Inkling 2 Mini** (does not run on upstream SYCL), are published as diffs in
+> **Inkling 2 Mini** (faster prompt processing), are published as diffs in
 > [patches/llama.cpp/](patches/llama.cpp/), as is, against `b12809`. The rest of our
 > patch set stays private.
+>
+> **Correction (2026-12-23):** this page used to say that Inkling 2 Mini does not run on
+> upstream SYCL. That was imprecise, and it is outdated: older builds ran it with
+> attention on the CPU, very slowly, and since #34061 (merged 2026-12-12) upstream runs
+> it on the card. Numbers: [docs/upstream-vs-patched.md](docs/upstream-vs-patched.md#inkling-2-mini-on-current-upstream).
 
 ## Headline numbers (upstream llama.cpp)
 
@@ -42,7 +47,8 @@ recorded. At 125K context, prefill ran at 714 tok/s (patched build).
 
 With our patches, GLM-4.7 Flash decodes at **91 / 79 / 34** instead of
 44 / 33 / 10. For everything else the patched build is within ±2 % of upstream or
-slightly slower. Inkling 2 Mini does not run on upstream SYCL at all yet. See
+slightly slower. Inkling 2 Mini is not in this table: on `b12809` its attention ran on
+the CPU. Current upstream runs it on the card. See
 [docs/upstream-vs-patched.md](docs/upstream-vs-patched.md); the GLM and Inkling
 parts are in [patches/llama.cpp/](patches/llama.cpp/).
 
