@@ -54,15 +54,18 @@ Observations:
 
 ## Production entries
 
+As of 23 December 2026. Muse Glimmer 30B 1.0 (UD-Q6_K_XL, 128K) was replaced by version 1.5.
+
 | Entry | Model / quant | Context | KV | Speculation | VRAM (buffer sum) |
 |---|---|---:|---|---|---:|
 | qwen38 | Qwen3.8 27B, Unsloth UD-Q5_K_M (19.9 GB) | 128K | f16 | MTP n-max 3 | ~29.0 GB |
 | ornith15 | Ornith 1.5 35B (256 experts, 8 active), Q5_K_M (25.4 GB) | 256K | f16 | – | 29.3 GB |
 | gemma4-31b | Gemma 4 31B, Unsloth QAT UD-Q4_K_XL (17.3 GB) + MTP head | 192K | q8_0 | MTP n-max 3 | 30.1 GB |
-| muse30 | Muse Glimmer 30B, Unsloth UD-Q6_K_XL (26.3 GB) + DFlash drafter | 128K | q8_0 | DFlash n-max 3 | ~30.2 GB |
+| muse1.5 | Muse Glimmer 1.5 30B, Unsloth UD-Q4_K_XL + DFlash 2 drafter | 256K | q8_0 | DFlash n-max 3 | [21.4 GiB](../benchmarks/muse-glimmer-1m/README.md) |
+| qwen4 | Qwen4 35B-A3B, Unsloth UD-Q4_K_XL, PLE table in system memory | 256K | q8_0 | – | 28.1 GiB (peak) |
 | mistral32 | Mistral Small 3.2 24B 2506, Q6_K (19.4 GB) | 128K | q8_0 | – | 30.2 GB |
 | glm47 | GLM-4.7 Flash, Unsloth UD-Q5_K_XL (21.7 GB) + slim MTP head, `-ub 2048` | 128K | f16 | ngram-mod + MTP n-max 1 | 30.2 GB |
-| inkling2-q4 | Inkling 2 Mini, Unsloth UD-Q4_K_XL (17.6 GB) + DSpark | 128K / 256K | f16 | DSpark n-max 2 | 25.5 / 30.6 GB |
+| inkling2-q4-256k | Inkling 2 Mini, Unsloth UD-Q4_K_XL (17.6 GB) + DSpark | 256K | f16 | DSpark n-max 2 | 30.6 GB |
 | nemotron35 | Nemotron 3.5 Lightning 30B-A3B, UD-Q5_K_XL (30.4 GB) | 128K | f16 | MTP n-max 3 | 30.9 GB |
 
 Long-context needle tests (a code word hidden in ~200K tokens of text), all

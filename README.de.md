@@ -62,7 +62,7 @@ Karte.
 * **KV `q8_0` ist seit November schneller als f16** (dichte Modelle bei 86K
   +23 bis +37 %). Im September war es umgekehrt. Alte Regeln neu messen.
   [docs/kv-cache-and-speculative.md](docs/kv-cache-and-speculative.md)
-* **Stromsparen:** Nach 10 Minuten entladen, Karte und Gehäusebrücke vom PCI abmelden,
+* **Stromsparen:** Nach 5 Minuten entladen, eine Minute später Karte und Gehäusebrücke vom PCI abmelden,
   Gehäuse per Steckdose aus: 69 W → 0 W. Erste Antwort nach dem Wecken in 18–27 s.
   Skripte (Init mit vollem BAR, Schläfer, Weck-Wrapper) unter [scripts/](scripts/).
 * **Nie einen rechnenden llama-server hart beenden:** Das löste zwei Engine-Resets aus.

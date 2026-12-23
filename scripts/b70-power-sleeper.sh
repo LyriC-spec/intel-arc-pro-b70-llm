@@ -18,8 +18,12 @@
 #
 # Lessons that shaped it (each was a real incident):
 #   * Never remove a card that has fallen off the bus while xe is still bound (config space reads 0xffff):
-#     doing so froze our host. Such a card is reported as ERROR every TOT_REPORT_S and left alone; only a host
-#     reboot recovers it. Never cut the plug while xe is bound either; that is how a card ends up in this state.
+#     doing so froze our host. Such a card is left alone and the plug is not touched. The state becomes "error"
+#     at once, so b70-wake-and-pick.sh uses the other card. Never cut the plug while xe is bound either; that is
+#     how a card ends up in this state.
+#   * A card that fell off may come back by itself: once the Thunderbolt link re-registered after 38 minutes and
+#     the card worked again without a reboot. So the log says WARNING for the first SELF_HEAL_S and only then
+#     ERROR "host reboot needed", repeated every DEAD_REPORT_S.
 #   * Without llama-swap reachable for SWAP_GONE_S the card is considered idle (it once stayed on for 21 h).
 #   * Some enclosures do not come back after a very short power-off (a Razer Core X on a TB5 port needed about a
 #     minute; set PAUSE_MIN_S=120 for it). An early wake waits for the rest of the pause.
@@ -37,7 +41,8 @@
 #   ENCLOSURE_PRIMARY ["ASMedia 246x"]  ENCLOSURE_SECONDARY ["Razer Core X"]  (Thunderbolt "vendor_name device_name")
 #   SLEEP_AFTER_S [600] TICK_S [5] PAUSE_MIN_S [10] ON_HELP_S [15] ON_HELP2_S [35] ON_CYCLE_S [30] ON_GIVEUP_S [60]
 #   MAX_FAILURES [3] SWAP_GONE_S [600] IDLE_SOURCE [swap] RESERVED_MAX_S [900] SWAP_UNIT [] CONTAINER_NAME []
-#   DEAD_CHECK_S [60] DEAD_REPORT_S [600]
+#   DEAD_CHECK_S [60] DEAD_REPORT_S [600] SELF_HEAL_S [2700]
+#   Aoostar AG03: its Thunderbolt name is "Intel TBT5", so set ENCLOSURE_PRIMARY or ENCLOSURE_SECONDARY to that.
 #
 # Translated from the German script we run in production (same logic, same timings). This English copy has been
 # syntax-checked and smoke-tested in observe-only mode, not run through full sleep/wake cycles.
@@ -48,12 +53,14 @@ PAUSE_MIN_S="${PAUSE_MIN_S:-10}"; ON_HELP_S="${ON_HELP_S:-15}"; ON_HELP2_S="${ON
 ON_GIVEUP_S="${ON_GIVEUP_S:-60}"; MAX_FAILURES="${MAX_FAILURES:-3}"; SWAP_GONE_S="${SWAP_GONE_S:-600}"
 IDLE_SOURCE="${IDLE_SOURCE:-swap}"; RESERVED_MAX_S="${RESERVED_MAX_S:-900}"; SWAP_UNIT="${SWAP_UNIT:-}"
 DEAD_CHECK_S="${DEAD_CHECK_S:-60}"; DEAD_REPORT_S="${DEAD_REPORT_S:-600}"; CONTAINER_NAME="${CONTAINER_NAME:-}"
+SELF_HEAL_S="${SELF_HEAL_S:-2700}"; dead_since=0; dead_error=0
 B70_INIT="${B70_INIT:-/usr/local/sbin/b70-egpu-init.sh}"; PRIMARY_BRIDGE="${B70_PRIMARY_BRIDGE:-0x1b21:0x2461}"
 ENCLOSURE_PRIMARY="${ENCLOSURE_PRIMARY:-ASMedia 246x}"; ENCLOSURE_SECONDARY="${ENCLOSURE_SECONDARY:-Razer Core X}"
 RENDER=; CARD=; ENCL=
 mkdir -p "$RUN"; chmod 777 "$RUN"
 z() { printf '%s %s\n' "$(date '+%F %T')" "$*" | tee -a "$RUN/sleeper.log"; }
-state() { printf '%s' "$1" > "$RUN/state.new" && mv -f "$RUN/state.new" "$RUN/state"; }
+# "on" and "off" also reset the clock of report_dead
+state() { local rc; printf '%s' "$1" > "$RUN/state.new" && mv -f "$RUN/state.new" "$RUN/state"; rc=$?; [[ "$1" == on || "$1" == off ]] && { dead_since=0; dead_error=0; }; return $rc; }
 # up to three attempts; a Tasmota plug on weak WiFi sometimes needs seconds after a pause
 plug() { local i r; for i in 1 2 3; do r=$(curl -fsS --connect-timeout 5 -m 12 "http://$PLUG/cm?cmnd=Power%20$1" 2>/dev/null) && [[ "$r" == *POWER* ]] && { echo "$r"; return 0; }; sleep 1; done; return 1; }
 plug_state() { local i r; for i in 1 2 3; do r=$(curl -fsS --connect-timeout 5 -m 12 "http://$PLUG/cm?cmnd=Power" 2>/dev/null | grep -oE 'ON|OFF') && { echo "$r"; return 0; }; sleep 1; done; return 1; }
@@ -71,7 +78,11 @@ nodes() { local g; g=$(find_gpu) || { RENDER=/dev/dri/b70-missing; CARD=/dev/dri
 # dead = on the bus, xe bound, config space reads 0xffff or cannot be read (card fell off the bus, driver hangs)
 card_dead() { local g c; g=$(find_gpu) || return 1; [[ -L /sys/bus/pci/devices/$g/driver && "$(basename "$(readlink /sys/bus/pci/devices/$g/driver)")" == xe ]] || return 1
   c=$(timeout 5 od -An -tx1 -N2 "/sys/bus/pci/devices/$g/config" 2>/dev/null | tr -d ' \n'); [[ "$c" == ffff || -z "$c" ]]; }
-report_dead() { z "$1: ERROR card $(find_gpu || echo ?) does not answer (config space 0xffff, xe bound): nothing removed, plug unchanged ($(plug_state)); host reboot needed"; }
+# WARNING while the card may still come back by itself, ERROR after SELF_HEAL_S
+report_dead() { local now d what; now=$(date +%s); (( dead_since > 0 )) || dead_since=$now; d=$(( now - dead_since ))
+  what="card $(find_gpu || echo ?) does not answer (config space 0xffff, xe bound): nothing removed, plug unchanged ($(plug_state))"
+  if (( d < SELF_HEAL_S )); then z "$1: WARNING $what; for $(( d / 60 )) min, waiting up to $(( SELF_HEAL_S / 60 )) min for it to come back"
+  else dead_error=1; z "$1: ERROR $what; not back after $(( d / 60 )) min, host reboot needed"; fi; }
 card_on() { local g; g=$(find_gpu) || return 1; [[ -L /sys/bus/pci/devices/$g/driver && "$(basename "$(readlink /sys/bus/pci/devices/$g/driver)")" == xe ]] || return 1; card_dead && return 1; nodes || return 1; [[ -c $RENDER && -c $CARD ]]; }
 running() { curl -s -m 5 "$SWAP_URL/running" 2>/dev/null; }
 # reservation by b70-wake-and-pick.sh ($RUN/reserved), valid for at most RESERVED_MAX_S
@@ -88,15 +99,16 @@ enclosure_present() { local d v n w; [[ "${B70_CARD:-primary}" == secondary ]] &
   for d in /sys/bus/thunderbolt/devices/*; do v=$(cat $d/vendor_name 2>/dev/null); n=$(cat $d/device_name 2>/dev/null)
   [[ "$v $n" == "$ENCLOSURE_PRIMARY" || "$v $n" == "$ENCLOSURE_SECONDARY" ]] && { ENCL="$v $n"; return 0; }; done; return 1; }
 is() { [[ "$(vd $1)" == "$2:$3" ]]; }
-# branch to remove when sleeping: TB3 enclosure (Intel Alpine Ridge 15da) = topmost 15da bridge;
+# branch to remove when sleeping: TB3 enclosure (Intel Alpine Ridge 15da) or TB5/USB4 enclosure (Intel JHL9480
+# 5786, Aoostar AG03) = topmost such bridge;
 # USB4 enclosure (ASMedia 2461) = the switch directly below the lowest ASMedia bridge, i.e. the card's own switch
 branch_of() { local d asm="" br=""; for d in ${1//\// }; do [[ -e /sys/bus/pci/devices/$d/device ]] || continue
-    is $d 0x8086 0x15da && { echo $d; return 0; }
+    { is $d 0x8086 0x15da || is $d 0x8086 0x5786; } && { echo $d; return 0; }
     [[ -n "$asm" && -z "$br" ]] && ! is $d 0x1b21 0x2461 && br=$d
     is $d 0x1b21 0x2461 && { asm=$d; br=""; }; done
   [[ -n "$br" ]] && { echo $br; return 0; }; return 1; }
-# topmost enclosure bridge above the card (15da or 2461)
-enclosure_top() { local d; for d in ${1//\// }; do [[ -e /sys/bus/pci/devices/$d/device ]] || continue; is $d 0x8086 0x15da || is $d 0x1b21 0x2461 && { echo $d; return 0; }; done; return 1; }
+# topmost enclosure bridge above the card (15da, 5786 or 2461)
+enclosure_top() { local d; for d in ${1//\// }; do [[ -e /sys/bus/pci/devices/$d/device ]] || continue; is $d 0x8086 0x15da || is $d 0x8086 0x5786 || is $d 0x1b21 0x2461 && { echo $d; return 0; }; done; return 1; }
 plug_off() { local r; r=$(plug Off) || r=""; if [[ -n "$r" ]]; then z "$1: plug off: $r"; else z "$1: WARNING plug $PLUG did not answer Off (three attempts), enclosure may still have power"; fi; date +%s > "$RUN/plug-off-since"; }
 wait_pause() { local since rest; [[ "$(plug_state)" == OFF ]] || return 0; since=$(cat "$RUN/plug-off-since" 2>/dev/null || echo 0)
   rest=$(( PAUSE_MIN_S - ($(date +%s) - since) )); (( rest > 0 )) || return 0; z "wake: minimum pause, waiting $rest s"; sleep "$rest"; }
@@ -188,7 +200,7 @@ while true; do
   if [[ "$st" == on || "$st" == error ]] && (( $(date +%s) - dead_checked >= DEAD_CHECK_S )); then
     dead_checked=$(date +%s)
     if card_dead; then
-      if [[ "$st" == on ]] || (( $(date +%s) - dead_reported >= DEAD_REPORT_S )); then report_dead card; dead_reported=$(date +%s); fi
+      if [[ "$st" == on ]] || (( $(date +%s) - dead_reported >= DEAD_REPORT_S )) || (( dead_since > 0 && dead_error == 0 && $(date +%s) - dead_since >= SELF_HEAL_S )); then report_dead card; dead_reported=$(date +%s); fi
       state error; st=error; idle_since=""; gone_since=""
     elif [[ "$st" == on ]] && ! nodes_match; then
       report_nodes state; state error; st=error; idle_since=""; gone_since=""

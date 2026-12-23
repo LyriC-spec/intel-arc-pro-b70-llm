@@ -32,10 +32,12 @@
 # Environment
 #   B70_CARD=primary|secondary          which card (default primary)
 #   B70_PRIMARY_BRIDGE=0x1b21:0x2461    vendor:device of a bridge that only the primary card's enclosure has
-#                                       (default: ASMedia ASM246x of a USB4 enclosure)
-#   B70_ENCLOSURE_BRIDGES="0x8086:0x15da 0x1b21:0x2461"  topmost bridge of each supported enclosure type
-#                                       (Intel Alpine Ridge of a TB3 enclosure, ASMedia ASM246x of a USB4 enclosure)
-#   B70_ENCLOSURE_NAMES="Razer:Core X|ASMedia:246x"      Thunderbolt vendor_name:device_name to authorize
+#                                       (default: ASMedia ASM246x of a USB4 enclosure). With two identical
+#                                       enclosures use the root port the primary one hangs on, for us 0x8086:0x7ec4
+#   B70_ENCLOSURE_BRIDGES="0x8086:0x15da 0x8086:0x5786 0x1b21:0x2461"  topmost bridge of each supported enclosure
+#                                       (Intel Alpine Ridge: Razer Core X; Intel JHL9480: Aoostar AG03;
+#                                       ASMedia ASM246x: Minisforum AG02)
+#   B70_ENCLOSURE_NAMES="Razer:Core X|ASMedia:246x|Intel:TBT5"  Thunderbolt vendor_name:device_name to authorize
 #   B70_BAR2_LOG2MB=15                  BAR2 size as log2(MiB); 15 = 32 GiB, 14 = 16 GiB
 #   B70_AFTER_INIT=/path/to/hook        optional command run after a healthy primary card (e.g. link speed policy)
 #
@@ -45,8 +47,8 @@ CHECK=0; [[ "${1:-}" == --check ]] && CHECK=1
 BAR2_LOG2MB=${B70_BAR2_LOG2MB:-15}
 CARD=${B70_CARD:-primary}
 PRIMARY_BRIDGE=${B70_PRIMARY_BRIDGE:-0x1b21:0x2461}
-ENCLOSURE_BRIDGES=${B70_ENCLOSURE_BRIDGES:-0x8086:0x15da 0x1b21:0x2461}
-ENCLOSURE_NAMES=${B70_ENCLOSURE_NAMES:-Razer:Core X|ASMedia:246x}
+ENCLOSURE_BRIDGES=${B70_ENCLOSURE_BRIDGES:-0x8086:0x15da 0x8086:0x5786 0x1b21:0x2461}
+ENCLOSURE_NAMES=${B70_ENCLOSURE_NAMES:-Razer:Core X|ASMedia:246x|Intel:TBT5}
 log(){ printf 'b70-egpu-init: %s\n' "$*"; }
 vd(){ echo "$(cat /sys/bus/pci/devices/$1/vendor 2>/dev/null):$(cat /sys/bus/pci/devices/$1/device 2>/dev/null)"; }
 primary_card() { local p d; for p in /sys/bus/pci/devices/*; do [[ "$(vd $(basename $p))" == 0x8086:0xe223 ]] || continue

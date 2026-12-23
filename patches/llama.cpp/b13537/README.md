@@ -26,7 +26,7 @@ support but computes wrongly or aborts on. We only have Arc Pro B70 cards; for p
 |---|---|---|
 | `0001` ARGMAX, CROSS_ENTROPY_LOSS | abort on inputs with gaps between rows; ARGMAX gives −1 for rows that are all −inf; data race in the row sum | [#35537](https://github.com/ggml-org/llama.cpp/issues/35537) |
 | `0002` LEAKY_RELU, XIELU, SQR, SQRT, SIN, COS, LOG | **wrong values without an error** on inputs with gaps between rows | [#35537](https://github.com/ggml-org/llama.cpp/issues/35537) |
-| `0003` SOFT_MAX | **wrong values without an error** for some row widths, for example 496 and 1000 | [#35541](https://github.com/ggml-org/llama.cpp/issues/35541) |
+| `0003` SOFT_MAX | **wrong values without an error** for some row widths, for example 496 and 1000 | [#35541](https://github.com/ggml-org/llama.cpp/issues/35541), submitted as [PR #35708](https://github.com/ggml-org/llama.cpp/pull/35708) (open) |
 | `0004` `supports_op` and shapes | several operations abort on inputs they claim to support; they now run on the CPU. Also TIMESTEP_EMBEDDING with an odd dim, SSM_CONV with padded sequences, PAD_REFLECT_1D above 2^31 work items | ARGSORT in #35537, the rest is not reported |
 
 None of the language models we run hits these cases. We found them with

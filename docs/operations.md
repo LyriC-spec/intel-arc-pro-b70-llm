@@ -8,8 +8,9 @@ and power comes from the enclosure's own supply. So we switch the enclosure off.
 
 How it works:
 
-1. llama-swap unloads the model after `ttl: 600` (10 minutes).
-2. A small "sleeper" service waits another 10 minutes without a loaded model, then
+1. llama-swap unloads the model after `ttl: 300` (5 minutes; 10 until 6 December).
+2. A small "sleeper" service waits another 60 s without a loaded model
+   (`SLEEP_AFTER_S=60`; it was 10 minutes), then
    **removes the card from PCI, then the enclosure's top bridge**, checks that both
    are gone, and switches a smart plug off: **0 W**.
 3. A wrapper in front of `llama-server` (the `cmd` in llama-swap) wakes the card on
@@ -78,7 +79,9 @@ Two B70, one per enclosure, one endpoint, see
   longer, and two instances cannot pick the free card.
 * **Now: one llama-swap, router `matrix`**, rule "any two models" (`+card & +card`).
   The wake wrapper chooses the card when a server starts: a card is busy if a process
-  has its DRM node open; free and awake before free and asleep.
+  has its DRM node open; free and awake before free and asleep. A card whose sleeper
+  reports `error` is skipped as long as the other one is free. `B70_PREFER` in a model's
+  `env:` asks for one card first.
 * **Twins:** every model X exists as `X.1` and `X.2` (`unlisted`). A selector X with
   `strategy: spillover, spillover: 1` sends the next request to the second twin when
   the first is busy. That twin starts on the free card, so the same model can run on
@@ -110,6 +113,7 @@ OpenCode 1.19.5 gave up after ~5 s, another agent client after 3 tries in ~4 s.
 | A model that does not fit is **not rejected**: llama.cpp fills VRAM, puts the rest in host memory through the driver, says "loaded", and runs at ~1 % speed. `GGML_SYCL_USM_SYSTEM=0` and `GGML_SYCL_ENABLE_VMM=0` did not prevent it. | Check the buffer sum in the server log; keep it at or below ~31.1 GB (≥ 1.5 GiB free). The build option `GGML_SYCL_HOST_MEM_FALLBACK=OFF` would make it fail instead |
 | Muse Q6 at 256K loaded (31.3 GB) and crashed on the first request ("Failed to allocate physical memory"). | Same rule: ≥ 1.5 GiB headroom |
 | An NVMe SSD controller error, and 2 s later the card fell off the bus during a model switch. `llama-server` hung, `docker stop` failed, removing the dead card from PCI led to soft lockups and a host stall. Cause open. | The sleeper never removes a card whose config space reads `0xffff` |
+| A card fell off the bus while idle. The wrapper kept picking it, and eleven starts in a row failed with HTTP 500 although the other card was free. After 38 minutes the Thunderbolt link came back by itself and the card worked again. | The wrapper skips a card in state `error`. The sleeper logs a warning for 45 minutes (`SELF_HEAL_S`) before it reports that a reboot is needed |
 | A card hung while being removed ("MMIO unreliable"), the next wake hung in rescan ("PCODE initialization timed out"). | Manual recovery: remove branch and enclosure bridge, power-cycle |
 | Over three days of measurement windows the engine-reset counter did not move. | Count real errors by pattern (`Engine reset`, `GT reset`, `GPU HANG`, `Fault response`, `CAT error`, `wedged`) from a journal cursor; ~30 harmless `xe` lines per wake ("failed to assign" for ROM/VF BARs) are normal |
 

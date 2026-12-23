@@ -12,10 +12,10 @@
 # llama-server, so SYCL0 is always the chosen card. Without power saving and with
 # fixed device order you can instead start each twin with its own --device.
 #
-# Tested with llama-swap v259 and v279 and llama.cpp b12809 (SYCL). Note: stock
+# We run it with llama-swap v279 and llama.cpp b13537 (SYCL). Note: stock
 # llama-swap may evict a model that is still computing when an idle one could be
 # evicted instead; our fix is in patches/llama-swap/.
-# Only two models are shown; llama-swap-two-cards-full.yaml has all 13.
+# Only two models are shown; llama-swap-two-cards-full.yaml has all 12.
 
 healthCheckTimeout: 900          # waking a card plus loading 25 GB can take a while
 logLevel: info
@@ -39,7 +39,7 @@ macros:
 models:
 
   # --- Qwen3.8 27B dense with its built-in MTP head, 128K, KV f16 -----------
-  # Upstream b12809: decode 58 short / 49 after 9.5K / 35 at 86K, prefill ~1,160.
+  # Upstream b13537: decode 52 short / 54 after 9K / 32 at 80K, prefill 1,183 (9K).
   # f16 instead of q8_0 here because of a quality drop we could not rule out.
   "qwen38.1":
     cmd: >
@@ -50,7 +50,7 @@ models:
       --cache-type-k f16 --cache-type-v f16
       --spec-type draft-mtp --spec-draft-n-max 3
     proxy: "http://127.0.0.1:${PORT}"
-    ttl: 600
+    ttl: 300
     checkEndpoint: "/health"
     unlisted: true
   "qwen38.2":
@@ -62,7 +62,7 @@ models:
       --cache-type-k f16 --cache-type-v f16
       --spec-type draft-mtp --spec-draft-n-max 3
     proxy: "http://127.0.0.1:${PORT}"
-    ttl: 600
+    ttl: 300
     checkEndpoint: "/health"
     unlisted: true
 
@@ -79,7 +79,7 @@ models:
       --spec-type draft-mtp --spec-draft-n-max 3
       --spec-draft-model /models/mtp-gemma-4-31B-it.gguf
     proxy: "http://127.0.0.1:${PORT}"
-    ttl: 600
+    ttl: 300
     checkEndpoint: "/health"
     unlisted: true
   "gemma4-31b.2":
@@ -92,7 +92,7 @@ models:
       --spec-type draft-mtp --spec-draft-n-max 3
       --spec-draft-model /models/mtp-gemma-4-31B-it.gguf
     proxy: "http://127.0.0.1:${PORT}"
-    ttl: 600
+    ttl: 300
     checkEndpoint: "/health"
     unlisted: true
 

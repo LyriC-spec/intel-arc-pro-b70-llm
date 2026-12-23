@@ -4,9 +4,14 @@
 #
 # 1. Pick a card (only with B70_PICK=auto), under the lock $LOCK:
 #    a card is busy if a process in the container has it open via DRM (fdinfo drm-pdev) or a live reservation
-#    exists ($RUN/reserved of that card). Among free cards prefer an awake one (sleeper state "on"), primary
-#    before secondary; otherwise primary before secondary. No free card: wait up to PICK_WAIT_S (llama-swap stops
-#    an evicted model before starting the new one). Write the reservation "PID model time", release the lock.
+#    exists ($RUN/reserved of that card). A card is faulty if its sleeper reports the state "error" (fell off the
+#    bus, failed wakes, locked). Order: the preferred card (B70_PREFER) if free and not faulty, even if it sleeps;
+#    then free awake cards; then free sleeping cards, primary before secondary each time. A faulty card is only
+#    taken if nothing else is free (the start then fails quickly instead of waiting for a card llama-swap will
+#    not clear). No free card: wait up to PICK_WAIT_S (llama-swap stops an evicted model before starting the new
+#    one). Write the reservation "PID model time", release the lock.
+#    Why the faulty check: one of our cards dropped off the bus while idle, and eleven starts in a row failed
+#    with HTTP 500 because the wrapper kept picking it while the other card was free.
 # 2. Without the lock: wake the card through its sleeper (b70-power-sleeper.sh) and wait until it reports "on".
 # 3. Under the lock: empty /dev/dri, create only the nodes of the chosen card, exec llama-server (same PID).
 #    A helper process holds the lock until the server has opened the card (fdinfo), then removes the reservation.
@@ -21,6 +26,7 @@
 #
 # Environment
 #   B70_PICK=auto            pick the card per start (two cards behind one llama-swap)
+#   B70_PREFER=primary|secondary  with B70_PICK=auto: try this card first (set it per model in the llama-swap env:)
 #   B70_CARD=primary|secondary   fixed card without B70_PICK
 #   B70_OWN_NODES=1          create the DRM nodes of B70_CARD (without B70_PICK)
 #   B70_PRIMARY_BRIDGE=0x1b21:0x2461  see b70-egpu-init.sh
@@ -53,7 +59,11 @@ if [[ "${B70_PICK:-}" == auto ]]; then
     if [[ -s "$l/reserved" ]]; then read -r pid _ < "$l/reserved"; [[ "$pid" != "$$" ]] && kill -0 "$pid" 2>/dev/null && return 0; fi
     return 1; }
   awake() { [[ "$(cat "${RUN_OF[$1]}/state" 2>/dev/null)" == on ]]; }
-  pick() { local k; for k in primary secondary; do busy $k || ! awake $k || { echo $k; return 0; }; done
+  faulty() { [[ "$(cat "${RUN_OF[$1]}/state" 2>/dev/null)" == error ]]; }
+  pick() { local k v=${B70_PREFER:-}
+    if [[ "$v" == primary || "$v" == secondary ]] && ! busy $v && ! faulty $v; then echo $v; return 0; fi
+    for k in primary secondary; do busy $k || faulty $k || ! awake $k || { echo $k; return 0; }; done
+    for k in primary secondary; do busy $k || faulty $k || { echo $k; return 0; }; done
     for k in primary secondary; do busy $k || { echo $k; return 0; }; done; return 1; }
   flock -w 900 9 || { z "ERROR card-pick lock not free after 900 s ($MODEL)"; exit 1; }
   t0=$(date +%s)
@@ -64,7 +74,7 @@ if [[ "${B70_PICK:-}" == auto ]]; then
   RUN=${RUN_OF[$CARD]}
   printf '%s %s %s\n' "$$" "$MODEL" "$(date +%s)" > "$RUN/reserved"
   trap 'rm -f "$RUN/reserved"; exit 143' TERM INT
-  z "card pick: $MODEL on $CARD (state $(cat "$RUN/state" 2>/dev/null); primary $(awake primary && echo awake || echo asleep), secondary $(awake secondary && echo awake || echo asleep))"
+  z "card pick: $MODEL on $CARD${B70_PREFER:+ (preferred $B70_PREFER)} (state $(cat "$RUN/state" 2>/dev/null); primary $(faulty primary && echo faulty || { awake primary && echo awake || echo asleep; }), secondary $(faulty secondary && echo faulty || { awake secondary && echo awake || echo asleep; }))"
   flock -u 9
 fi
 

@@ -96,7 +96,7 @@ KV no longer gets expanded to f16. Dense models decode 23–37 % faster at 86K c
 with `q8_0`. In September it was the other way round. Re-measure old rules on
 every new build.
 
-**Power saving works**: unload after 10 minutes idle, remove the card from PCI,
+**Power saving works**: unload after 5 minutes idle, a minute later remove the card from PCI,
 switch the enclosure off with a smart plug (69 W → 0 W at the wall). A request
 wakes it; first answer after 18–27 s including model load.
 → [docs/operations.md](docs/operations.md), scripts in [scripts/](scripts/)
@@ -129,7 +129,7 @@ both cards. A third concurrent request gets HTTP 429 immediately.
 
 Config: [examples/llama-swap-two-cards.yaml](examples/llama-swap-two-cards.yaml) (short,
 two models) and [examples/llama-swap-two-cards-full.yaml](examples/llama-swap-two-cards-full.yaml)
-(all 13 models we run, with sizes and notes).
+(all 12 entries we run, with sizes and notes).
 
 ## What is in this repository
 
