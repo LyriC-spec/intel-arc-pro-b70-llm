@@ -22,6 +22,11 @@ Eingabetoken kam das erste Token 0,30 Sekunden früher. Beide Werte sind Mediane
 im RAM und allen Experten auf der Karte. Als wir die Experten aller 41 Schichten
 auf die CPU verlagerten, sank die Ausgabe von 73,9 auf 38,8 Token/s.
 
+[Muse Glimmer 1.5 mit bis zu 971.000 Eingabetoken](benchmarks/muse-glimmer-1m/README.md)
+lief auf einer B70. **Eine Million Token Kontext ging in diesem Aufbau nur mit
+Q8 für den KV-Cache.** Die Gewichte blieben Q4. Bei 1M erreichte das Modell
+13 und 12 von 14 Punkten. Bei 512K mit Q8 bestanden beide Läufe den Suchtest.
+
 **Zu den Patches:** Alle Zahlen sind als „Upstream“ (mit normalem llama.cpp nachstellbar)
 oder „gepatcht“ gekennzeichnet. Mit aktuellem llama.cpp braucht keines der Modelle hier einen
 Patch, um zu laufen, und den meisten bringt einer nichts. Ausnahmen sind GLM-4.7 Flash

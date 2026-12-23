@@ -23,6 +23,10 @@ token with 86,000 input tokens on a loaded model (median paired savings).
 All 41 fit with the embedding table in host RAM. Moving the experts to the CPU
 reduced generation from 73.9 to 38.8 tok/s in our 7 December test.
 
+[Muse Glimmer 1.5 at up to 971K input tokens](benchmarks/muse-glimmer-1m/README.md)
+ran on one B70. The 1M window worked only with a Q8 KV cache in this setup.
+It scored 13/14 and 12/14. The largest Q8 window to pass both runs was 512K.
+
 **Deutsche Kurzfassung:** [README.de.md](README.de.md)
 
 > **About patches.** Everything below either says "upstream" (what you can reproduce with

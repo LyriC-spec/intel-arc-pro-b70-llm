@@ -1,0 +1,7 @@
+context,kv_cache,input_k_min,input_k_max,score_run1,score_run2,score_run3,prefill_tps_min,prefill_tps_max,decode_tps_min,decode_tps_max,elapsed_s_min,elapsed_s_max,followup_s,timing_scope
+256K,f16,234,239,14,14,14,807,814,21,24,312,318,7.8,reported
+256K,q8_0,236,239,14,14,14,801,805,45,53,309,309,5.0,reported
+512K,f16,479,487,14,14,,565,565,11.9,11.9,898,898,11.6,second run only for rates and duration
+512K,q8_0,479,487,13,14,,555,562,37.6,37.8,874,894,5.8,reported
+768K,f16,732,732,13,14,,408,408,9.2,9.4,1848,1848,17.9,reported
+1M,q8_0,961,971,13,12,,348,350,23,26,2771,2820,10.7,reported

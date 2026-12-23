@@ -100,6 +100,9 @@ Corrected with that third build, the patches change this (everything else is wit
 | Qwen3.8 27B | – | – / – / +6 % |
 | Muse Glimmer 1.5, Gemma 4, Mistral, Qwen4 | – | – |
 
+A [separate long-context test with Muse Glimmer 1.5](../benchmarks/muse-glimmer-1m/README.md)
+used v19 and up to 971K input tokens. The 1M window ran only with q8_0 KV in that setup.
+
 ## Quality checks of the patched build
 
 * Same answers byte for byte in two starts at temperature 0, for all six models that run
