@@ -57,6 +57,8 @@ What worked on Thunderbolt/USB4 hosts:
 
 ## Enclosures and links
 
+[40 vs 80 Gbit/s with two AG03 enclosures](../benchmarks/b70-usb4-40-vs-80/README.md) (23 December 2026). The table below describes the earlier setup.
+
 | | Minisforum AG02 | Razer Core X |
 |---|---|---|
 | Controller | ASMedia ASM246x (USB4) | Intel Alpine Ridge (Thunderbolt 3) |
@@ -67,8 +69,8 @@ What worked on Thunderbolt/USB4 hosts:
 | Wall power, card idle with driver | 69 W | 66 W |
 | Quirk | – | needs ≥ 1 min without power, or the card does not come back |
 
-**The link costs nothing at compute time.** Weights live in VRAM, and only tokens and
-logits cross the link. It matters for load time (a 20–30 GB model).
+The earlier test found almost identical generation rates with the weights in VRAM.
+This comparison does not quantify the cost relative to an internal PCIe slot.
 
 The BadDLLP errors on the Core X are corrected link errors between the enclosure's
 controller and the card. We saw the same pattern with two different cards on two

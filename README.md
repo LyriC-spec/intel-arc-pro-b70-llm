@@ -8,6 +8,12 @@ cards behind one endpoint.
 There is little first-hand B70 experience online yet. This is ours, including
 what went wrong.
 
+**[USB4 at 40 and 80 Gbit/s on two B70 eGPUs](benchmarks/b70-usb4-40-vs-80/README.md)** (23 December 2026).
+With the model file cached, Qwen3.8 27B started in 8.74 vs 5.71 seconds.
+Once loaded, it generated 24.68 vs 24.69 tok/s after 9,500 input tokens without MTP.
+With expert weights from the first eight Ornith layers on the CPU, the first token arrived in 13.42 vs 8.40 s.
+[Raw measurements](benchmarks/b70-usb4-40-vs-80/runs.csv) · [Settings and reproduction](benchmarks/b70-usb4-40-vs-80/method.md)
+
 **Deutsche Kurzfassung:** [README.de.md](README.de.md)
 
 > **About patches.** We run our own patch set on top of llama.cpp. Everything below
@@ -70,9 +76,11 @@ CPU. On Thunderbolt hosts this is an address-window problem, not a BIOS
 checkbox. → [docs/hardware-egpu.md](docs/hardware-egpu.md),
 [scripts/b70-egpu-init.sh](scripts/b70-egpu-init.sh)
 
-**As an eGPU it costs nothing at compute time.** The same model on a USB4 enclosure
-(PCIe Gen4 x4 inside) and on a Thunderbolt 3 enclosure ran at 45.0 vs 44.9 tok/s
-with bit-identical output. The link only matters for load time.
+**Loading and generation behave differently.** The earlier AG02 and Core X
+test produced 44.9 and 45.0 tok/s with identical output. The
+[new AG03 comparison](benchmarks/b70-usb4-40-vs-80/README.md) measures both transfer directions,
+server startup, prompt processing and generation. Neither experiment included
+an internal PCIe baseline.
 
 **KV `q8_0` became faster than f16 in November.** Since upstream `b12140`, quantized
 KV no longer gets expanded to f16. Dense models decode 23–37 % faster at 86K context
@@ -130,7 +138,8 @@ two models) and [examples/llama-swap-two-cards-full.yaml](examples/llama-swap-tw
 |---|---|
 | Card | Intel Arc Pro B70, 32 GB GDDR6 (32,656 MiB reported), PCI ID `8086:e223` |
 | Host | Minisforum MS-02 Ultra (Core Ultra 9 285HX, 64 GB DDR5), Ubuntu Server 26.04, kernel 7.0, in-tree `xe` |
-| Enclosures | Minisforum AG02 (ASMedia USB4, PCIe Gen4 x4 inside); Razer Core X (Thunderbolt 3) |
+| Enclosures in the earlier tests | Minisforum AG02 (ASMedia USB4, PCIe Gen4 x4 inside); Razer Core X (Thunderbolt 3) |
+| 40/80 Gbit/s test | Two ASRock B70s, each in an Aoostar AG03. [Separate setup and build](benchmarks/b70-usb4-40-vs-80/method.md) |
 | Runtime | Intel compute runtime 26.35.39758, IGC 2.41.5, Level Zero loader 1.32, oneAPI 2026.1.3 |
 | Serving | llama-swap in Docker, one `llama-server` per model |
 

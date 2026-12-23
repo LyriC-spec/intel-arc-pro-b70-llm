@@ -5,6 +5,13 @@ Erfahrungen und Messwerte aus drei Monaten Betrieb von `llama.cpp` (SYCL) auf de
 Stromsparen und seit Dezember mit zwei Karten hinter einem Endpunkt. Die
 ausführliche Fassung ist englisch: [README.md](README.md).
 
+**[USB4 mit 40 und 80 Gbit/s im Vergleich](benchmarks/b70-usb4-40-vs-80/README.md)** (23.12.2026).
+Bei warmem Dateicache war Qwen3.8 27B nach 8,74 bzw. 5,71 Sekunden bereit.
+Nach 9.500 Eingabetoken erzeugten die Karten ohne MTP 24,68 bzw. 24,69 Token/s.
+Mit den Expertengewichten der ersten acht Ornith-Schichten im RAM kam das erste
+Token nach 13,42 bzw. 8,40 Sekunden.
+[Messdaten](benchmarks/b70-usb4-40-vs-80/runs.csv) · [Einstellungen und Ablauf](benchmarks/b70-usb4-40-vs-80/method.md)
+
 **Zu den Patches:** Wir betreiben einen eigenen Patchsatz für llama.cpp. Alle Zahlen
 sind als „Upstream“ (mit normalem llama.cpp nachstellbar) oder „gepatcht“
 gekennzeichnet. Kurz: Mit aktuellem llama.cpp brauchen die meisten Modelle keine
@@ -25,8 +32,10 @@ Karte. Mit `b13537` schreibt es etwa gleich schnell wie gepatcht, liest aber 25 
   `xe` zwar, aber Level Zero lehnt die Karte ab. An Thunderbolt-Rechnern ist das
   eine Frage der Adressfenster (`pci=realloc,hpmmioprefsize=48G`), nicht des
   BIOS-Schalters. [docs/hardware-egpu.md](docs/hardware-egpu.md)
-* **Als eGPU kostet sie beim Rechnen nichts.** USB4-Gehäuse und Thunderbolt-3-Gehäuse:
-  45,0 gegen 44,9 Token/s, Ausgabe bitgleich. Die Anbindung zählt nur beim Laden.
+* **Beim Laden lohnt sich der schnellere Anschluss.** Im älteren Vergleich
+  zwischen AG02 und Core X lag die Ausgabe bei 44,9 und 45,0 Token/s.
+  Der neue Test mit zwei AG03 trennt Ladezeit, Eingabeverarbeitung und Ausgabe.
+  Ein Vergleich mit internem PCIe steht aus.
 * **Tempo mit Upstream-llama.cpp** (b12809, Ausgabe kurz / nach 9,5K / bei 86K):
   Ornith 1.5 35B 104 / 97 / 63, Nemotron 3.5 30B 107 / 102 / 69, Qwen3.8 27B mit MTP
   58 / 49 / 35, Gemma 4 31B mit MTP 65 / 58 / 51, GLM-4.7 Flash 44 / 33 / 10
