@@ -1,5 +1,7 @@
 # Muse Glimmer 1.5 at up to 971K input tokens on one 32 GB Intel Arc Pro B70
 
+[DFlash-2 at 256K and 512K](https://github.com/LyriC-spec/tesla-t4-llm-benchmarks/blob/main/benchmarks/muse-glimmer-1m/dflash15.md) compares 3 and 15 proposals. Three delivered faster long-context decode on this B70.
+
 [Follow-up on a B70 and two Tesla T4s](https://github.com/LyriC-spec/tesla-t4-llm-benchmarks/tree/main/benchmarks/muse-glimmer-1m) (24 December 2026).
 With two new synthetic inputs above one million tokens, both systems scored 14/14 twice.
 The scripts, documents, host and build differ from the earlier test below.

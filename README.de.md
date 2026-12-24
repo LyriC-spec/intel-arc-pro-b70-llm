@@ -5,6 +5,10 @@ Erfahrungen und Messwerte aus drei Monaten Betrieb von `llama.cpp` (SYCL) auf de
 Stromsparen und seit Dezember mit zwei Karten hinter einem Endpunkt. Die
 ausführliche Fassung ist englisch: [README.md](README.md).
 
+[DFlash-2 mit 3 oder 15 Vorschlagstoken bei 256K und 512K](https://github.com/LyriC-spec/tesla-t4-llm-benchmarks/blob/main/benchmarks/muse-glimmer-1m/dflash15.md).
+Mit 15 Vorschlägen schrieben die beiden T4 rund 49 % und 20 % schneller,
+die B70 dagegen 23 % und 43 % langsamer.
+
 **[Muse Glimmer 1.5 mit DFlash-2 und einer Million Eingabetoken](https://github.com/LyriC-spec/tesla-t4-llm-benchmarks/tree/main/benchmarks/muse-glimmer-1m)** (24.12.2026).
 Die beiden T4 erreichten mit Q8-KV-Cache beim Schreiben im Mittel 9,64 Token/s,
 eine Arc Pro B70 kam auf 22,86 Token/s. Beide Systeme beantworteten in zwei
