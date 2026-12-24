@@ -1,5 +1,9 @@
 # Muse Glimmer 1.5 at up to 971K input tokens on one 32 GB Intel Arc Pro B70
 
+[Follow-up on a B70 and two Tesla T4s](https://github.com/LyriC-spec/tesla-t4-llm-benchmarks/tree/main/benchmarks/muse-glimmer-1m) (24 December 2026).
+With two new synthetic inputs above one million tokens, both systems scored 14/14 twice.
+The scripts, documents, host and build differ from the earlier test below.
+
 **The 1M context configuration ran only with a Q8 (`q8_0`) KV cache in this setup.** The model weights were UD-Q4_K_XL throughout. We have no 1M f16 measurement. The longest f16 test used a 768K context.
 
 The two 1M runs took **46–47 minutes** each. One scored 13/14 and the other 12/14. Our cutoff was at least 13 correct answers in **every** run. **512K was the largest Q8 configuration that passed.** We chose 256K for routine work and 512K for longer documents.

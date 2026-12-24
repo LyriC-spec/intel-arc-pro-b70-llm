@@ -5,6 +5,12 @@ Erfahrungen und Messwerte aus drei Monaten Betrieb von `llama.cpp` (SYCL) auf de
 Stromsparen und seit Dezember mit zwei Karten hinter einem Endpunkt. Die
 ausführliche Fassung ist englisch: [README.md](README.md).
 
+**[Muse Glimmer 1.5 mit DFlash-2 und einer Million Eingabetoken](https://github.com/LyriC-spec/tesla-t4-llm-benchmarks/tree/main/benchmarks/muse-glimmer-1m)** (24.12.2026).
+Die beiden T4 erreichten mit Q8-KV-Cache beim Schreiben im Mittel 9,64 Token/s,
+eine Arc Pro B70 kam auf 22,86 Token/s. Beide Systeme beantworteten in zwei
+Durchläufen jeweils alle 14 Fragen zum künstlichen Betriebsjournal richtig.
+Die erste Antwort dauerte auf den T4 rund 119 Minuten, auf der B70 rund 48 Minuten.
+
 **[USB4 mit 40 und 80 Gbit/s im Vergleich](benchmarks/b70-usb4-40-vs-80/README.md)** (23.12.2026).
 Bei warmem Dateicache war Qwen3.8 27B nach 8,74 bzw. 5,71 Sekunden bereit.
 Nach 9.500 Eingabetoken erzeugten die Karten ohne MTP 24,68 bzw. 24,69 Token/s.

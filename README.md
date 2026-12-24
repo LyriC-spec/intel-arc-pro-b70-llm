@@ -8,6 +8,11 @@ cards behind one endpoint.
 There is little first-hand B70 experience online yet. This is ours, including
 what went wrong.
 
+**[Muse Glimmer 1.5 with DFlash-2 at one million input tokens](https://github.com/LyriC-spec/tesla-t4-llm-benchmarks/tree/main/benchmarks/muse-glimmer-1m)** (24 December 2026).
+Two 16 GB T4s decoded at 9.64 tok/s and one Arc Pro B70 at 22.86 tok/s
+with a Q8 KV cache. Both scored 14/14 twice on the synthetic lookup task.
+The first request took about 119 minutes on the pair and 48 minutes on the B70.
+
 **[USB4 at 40 and 80 Gbit/s on two B70 eGPUs](benchmarks/b70-usb4-40-vs-80/README.md)** (23 December 2026).
 With the model file cached, Qwen3.8 27B started in 8.74 vs 5.71 seconds.
 Once loaded, it generated 24.68 vs 24.69 tok/s after 9,500 input tokens without MTP.
