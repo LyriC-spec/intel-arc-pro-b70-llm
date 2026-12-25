@@ -15,7 +15,7 @@
 # We run it with llama-swap v279 and llama.cpp b13537 (SYCL). Note: stock
 # llama-swap may evict a model that is still computing when an idle one could be
 # evicted instead; our fix is in patches/llama-swap/.
-# Only two models are shown; llama-swap-two-cards-full.yaml has all 12.
+# Only two models are shown; llama-swap-two-cards-full.yaml has 9.
 
 healthCheckTimeout: 900          # waking a card plus loading 25 GB can take a while
 logLevel: info

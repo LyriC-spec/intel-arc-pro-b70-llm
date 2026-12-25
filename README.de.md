@@ -37,6 +37,15 @@ lief auf einer B70. **Eine Million Token Kontext ging in diesem Aufbau nur mit
 Q8 für den KV-Cache.** Die Gewichte blieben Q4. Bei 1M erreichte das Modell
 13 und 12 von 14 Punkten. Bei 512K mit Q8 bestanden beide Läufe den Suchtest.
 
+**[Welches lokale Modell zum Programmieren?](docs/local-coding-models.md)** (24.12.2026, englisch).
+Fünf Modelle an kleinen Projekten mit versteckter Prüfung: Muse Glimmer 1.5 löste 18 von 18 in 820 Sekunden,
+Qwen4 17 von 17 in 1.458 Sekunden. Kleiner eigener Test, keine allgemeine Rangliste.
+
+**[AG02 an einem AMD-Rechner nur mit zwei PCIe-Leitungen](docs/hardware-egpu.md#ag02-on-an-amd-usb4-host-pcie-x2-instead-of-x4)** (24.12.2026, englisch).
+Im Kreuztest mit zwei Karten, zwei Gehäusen und zwei Rechnern trat es nur mit dem AG02 am AMD-Rechner auf (das AG03
+haben wir dort nicht probiert). Die Ausgabe war in je einem Lauf gleich schnell (rund 54 Token/s), allerdings mit
+verschiedenen Karten und Rechnern.
+
 **Zu den Patches:** Alle Zahlen sind als „Upstream“ (mit normalem llama.cpp nachstellbar)
 oder „gepatcht“ gekennzeichnet. Mit aktuellem llama.cpp braucht keines der Modelle hier einen
 Patch, um zu laufen, und den meisten bringt einer nichts. Ausnahmen sind GLM-4.7 Flash
@@ -86,9 +95,9 @@ Karte.
   sofort HTTP 429. Unsere zwei Patches für llama-swap (ruhendes Modell zuerst verdrängen;
   kleine Anfragen ohne Werkzeuge wie der Sitzungstitel bleiben auf der laufenden Karte,
   ein gewähltes Modell weckt also nur eine Karte) liegen unter
-  [patches/llama-swap/](patches/llama-swap/), die Config mit allen 13 Modellen unter
+  [patches/llama-swap/](patches/llama-swap/), eine Config mit 9 Einträgen unter
   [examples/llama-swap-two-cards-full.yaml](examples/llama-swap-two-cards-full.yaml).
 
-Gemessen auf eigener Hardware (Minisforum MS-02 Ultra, Gehäuse Minisforum AG02 und
+Gemessen auf eigener Hardware (Minisforum MS-02 Ultra, Gehäuse Aoostar AG02 und
 Razer Core X), ausgewertet mit Hilfe von KI-Assistenten. Kleine Stichproben, deutsche
 Testtexte; Einzelheiten zu den Grenzen im englischen README.

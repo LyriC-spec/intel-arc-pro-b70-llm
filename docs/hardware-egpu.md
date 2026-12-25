@@ -59,7 +59,7 @@ What worked on Thunderbolt/USB4 hosts:
 
 [40 vs 80 Gbit/s with two AG03 enclosures](../benchmarks/b70-usb4-40-vs-80/README.md) (23 December 2026). The table below describes the earlier setup.
 
-| | Minisforum AG02 | Razer Core X |
+| | Aoostar AG02 | Razer Core X |
 |---|---|---|
 | Controller | ASMedia ASM246x (USB4) | Intel Alpine Ridge (Thunderbolt 3) |
 | PCIe inside | 16 GT/s x4 (Gen4) | Gen3 x4 behind TB3 |
@@ -68,6 +68,40 @@ What worked on Thunderbolt/USB4 hosts:
 | Correctable PCIe errors (BadDLLP) | none | hundreds per second under load |
 | Wall power, card idle with driver | 69 W | 66 W |
 | Quirk | – | needs ≥ 1 min without power, or the card does not come back |
+
+### AG02 on an AMD USB4 host: PCIe x2 instead of x4
+
+On our Ryzen mini PC (Minisforum UM790 Pro, Ryzen 9 7940HS, BIOS 1.09, kernel 7.0) the link between the
+AG02's controller and the card trains at 16 GT/s **x2**. On the Intel host the same enclosure gets **x4**.
+We swapped cards, enclosures and hosts on 24 December 2026 to find out why:
+
+| Card | Enclosure | Host | Link inside the enclosure |
+|---|---|---|---|
+| Intel B70 | Aoostar AG03 | Intel (Core Ultra 9 285HX) | 16 GT/s x4 |
+| ASRock B70 | Aoostar AG02 | AMD, first USB4 port | 16 GT/s **x2** |
+| ASRock B70 | same AG02, same cable | Intel (Core Ultra 9 285HX) | 16 GT/s x4 |
+| ASRock B70 | same AG02, same cable | AMD, second USB4 port | 16 GT/s **x2** |
+| Intel B70 | same AG02 | AMD, both USB4 ports | 16 GT/s **x2** |
+
+So it is neither the card nor the cable, and the enclosure can do x4. We only see x2 with the AG02 on the AMD
+host. We did not try the AG03 there. The
+USB4 link itself was 2 × 20 Gb/s in all AG02 cases, error counters stayed at 0. We do not know the cause.
+Titles and search excerpts of forum threads mention x2 on AMD hosts with the AG02 and with newer adapters that
+use the ASM2464PDX. We could not open those threads. Other excerpts warn that AG02 units stopped working after
+flashing firmware made for other adapters, so we left the firmware alone.
+
+We saw little effect on inference. Muse Glimmer 1.5, one run each: decode 54 tok/s on both hosts, prompt processing
+of 13,358 tokens 1,303 tok/s (AG03, Intel host) against 1,165 tok/s (AG02 at x2, AMD host). Host,
+enclosure and card differ here, so the gap is not the x2 link alone.
+
+Read the width at the bridge above the card (`current_link_width` of the ASMedia `1b21:2461` device), not at
+the card itself. The card always shows 2.5 GT/s x1 behind its internal switch.
+
+**Do not check the BAR by the file size of `resource2`.** An ASRock card came up with a 256 MiB BAR that `xe`
+resized to 32 GiB. `stat` on `resource2` still said 256 MiB, while `lspci -vv` and the third line of
+`resource` were right. The Intel card did not show this.
+
+### Speed
 
 The earlier test found almost identical generation rates with the weights in VRAM.
 This comparison does not quantify the cost relative to an internal PCIe slot.

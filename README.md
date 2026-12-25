@@ -35,6 +35,12 @@ reduced generation from 73.9 to 38.8 tok/s in our 7 December test.
 ran on one B70. The 1M window worked only with a Q8 KV cache in this setup.
 It scored 13/14 and 12/14. The largest Q8 window to pass both runs was 512K.
 
+**[Which local model for coding?](docs/local-coding-models.md)** Five models on small projects with hidden tests
+(24 December 2026). Muse Glimmer 1.5 solved 18 of 18 in 820 s, Qwen4 17 of 17 in 1,458 s.
+
+**[AG02 at PCIe x2 on an AMD USB4 host](docs/hardware-egpu.md#ag02-on-an-amd-usb4-host-pcie-x2-instead-of-x4)**:
+a cross-test with two cards, two enclosures and two hosts (24 December 2026).
+
 **Deutsche Kurzfassung:** [README.de.md](README.de.md)
 
 > **About patches.** Everything below either says "upstream" (what you can reproduce with
@@ -137,13 +143,13 @@ both cards. A third concurrent request gets HTTP 429 immediately.
 
 Config: [examples/llama-swap-two-cards.yaml](examples/llama-swap-two-cards.yaml) (short,
 two models) and [examples/llama-swap-two-cards-full.yaml](examples/llama-swap-two-cards-full.yaml)
-(all 12 entries we run, with sizes and notes).
+(9 entries, with sizes and notes).
 
 ## What is in this repository
 
 | Path | Content |
 |---|---|
-| [docs/](docs/) | benchmarks, hardware and eGPU notes, KV cache and speculative decoding, operations, upstream vs patched |
+| [docs/](docs/) | benchmarks, coding models, hardware and eGPU notes, KV cache and speculative decoding, operations, upstream vs patched |
 | [examples/](examples/) | llama-swap configs for two cards (short and full) |
 | [scripts/](scripts/) | eGPU init with full BAR, power-saving sleeper, wake-and-pick wrapper, systemd units |
 | [patches/llama.cpp/b13537/](patches/llama.cpp/b13537/) | SYCL bug fixes and speed patches (against `b13537`) |
@@ -156,7 +162,7 @@ two models) and [examples/llama-swap-two-cards-full.yaml](examples/llama-swap-tw
 |---|---|
 | Card | Intel Arc Pro B70, 32 GB GDDR6 (32,656 MiB reported), PCI ID `8086:e223` |
 | Host | Minisforum MS-02 Ultra (Core Ultra 9 285HX, 64 GB DDR5), Ubuntu Server 26.04, kernel 7.0, in-tree `xe` |
-| Enclosures in the earlier tests | Minisforum AG02 (ASMedia USB4, PCIe Gen4 x4 inside); Razer Core X (Thunderbolt 3) |
+| Enclosures in the earlier tests | Aoostar AG02 (ASMedia USB4, PCIe Gen4 x4 inside); Razer Core X (Thunderbolt 3) |
 | 40/80 Gbit/s test | Two ASRock B70s, each in an Aoostar AG03. [Separate setup and build](benchmarks/b70-usb4-40-vs-80/method.md) |
 | Runtime | Intel compute runtime 26.35.39758, IGC 2.41.5, Level Zero loader 1.32, oneAPI 2026.1.3 |
 | Serving | llama-swap in Docker, one `llama-server` per model |
@@ -177,7 +183,7 @@ Thunderbolt and a Ryzen mini PC (AMD USB4). Several lessons below come from ther
 * **Speculative decoding numbers depend on the text.** Compare builds only without
   speculation.
 * **Quality** was checked with needle tests and a small internal tool-use test
-  (19–76 decisions per run); none of it is a general ranking.
+  (19–76 decisions per run), and small coding projects ([results](docs/local-coding-models.md)); none of it is a general ranking.
 * **One card model, our own builds.** Runtime and IGC versions changed results by up
   to 20 % (see [docs/hardware-egpu.md](docs/hardware-egpu.md)).
 

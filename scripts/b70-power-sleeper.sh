@@ -21,9 +21,9 @@
 #     doing so froze our host. Such a card is left alone and the plug is not touched. The state becomes "error"
 #     at once, so b70-wake-and-pick.sh uses the other card. Never cut the plug while xe is bound either; that is
 #     how a card ends up in this state.
-#   * A card that fell off may come back by itself: once the Thunderbolt link re-registered after 38 minutes and
-#     the card worked again without a reboot. So the log says WARNING for the first SELF_HEAL_S and only then
-#     ERROR "host reboot needed", repeated every DEAD_REPORT_S.
+#   * For a card that fell off, the log says WARNING for the first SELF_HEAL_S and only then ERROR "host reboot
+#     needed", repeated every DEAD_REPORT_S. We have not seen a card come back by itself. By hand it came back three
+#     times without a reboot, see "Stability" in docs/operations.md.
 #   * Without llama-swap reachable for SWAP_GONE_S the card is considered idle (it once stayed on for 21 h).
 #   * Some enclosures do not come back after a very short power-off (a Razer Core X on a TB5 port needed about a
 #     minute; set PAUSE_MIN_S=120 for it). An early wake waits for the rest of the pause.

@@ -36,7 +36,7 @@
 #                                       enclosures use the root port the primary one hangs on, for us 0x8086:0x7ec4
 #   B70_ENCLOSURE_BRIDGES="0x8086:0x15da 0x8086:0x5786 0x1b21:0x2461"  topmost bridge of each supported enclosure
 #                                       (Intel Alpine Ridge: Razer Core X; Intel JHL9480: Aoostar AG03;
-#                                       ASMedia ASM246x: Minisforum AG02)
+#                                       ASMedia ASM246x: Aoostar AG02)
 #   B70_ENCLOSURE_NAMES="Razer:Core X|ASMedia:246x|Intel:TBT5"  Thunderbolt vendor_name:device_name to authorize
 #   B70_BAR2_LOG2MB=15                  BAR2 size as log2(MiB); 15 = 32 GiB, 14 = 16 GiB
 #   B70_AFTER_INIT=/path/to/hook        optional command run after a healthy primary card (e.g. link speed policy)

@@ -38,7 +38,7 @@ because the wrapper creates the device nodes itself.
 * **Enclosure types**: `B70_ENCLOSURE_BRIDGES` (PCI IDs of the enclosures' top bridges) and
   `B70_ENCLOSURE_NAMES` / `ENCLOSURE_PRIMARY` / `ENCLOSURE_SECONDARY` (Thunderbolt
   `vendor_name device_name`). The scripts know the bridges of the Razer Core X (Intel
-  Alpine Ridge, `8086:15da`), the Minisforum AG02 (ASMedia, `1b21:2461`) and the Aoostar
+  Alpine Ridge, `8086:15da`), the Aoostar AG02 (ASMedia, `1b21:2461`) and the Aoostar
   AG03 (Intel JHL9480, `8086:5786`). The AG03 calls itself `Intel TBT5`, so set
   `ENCLOSURE_PRIMARY` / `ENCLOSURE_SECONDARY` of the sleeper to that.
 * **Idle time**: the sleeper default is 600 s. We use `SLEEP_AFTER_S=60` with `ttl: 300`

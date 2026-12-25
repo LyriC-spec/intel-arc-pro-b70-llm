@@ -113,9 +113,25 @@ OpenCode 1.19.5 gave up after ~5 s, another agent client after 3 tries in ~4 s.
 | A model that does not fit is **not rejected**: llama.cpp fills VRAM, puts the rest in host memory through the driver, says "loaded", and runs at ~1 % speed. `GGML_SYCL_USM_SYSTEM=0` and `GGML_SYCL_ENABLE_VMM=0` did not prevent it. | Check the buffer sum in the server log; keep it at or below ~31.1 GB (≥ 1.5 GiB free). The build option `GGML_SYCL_HOST_MEM_FALLBACK=OFF` would make it fail instead |
 | Muse Q6 at 256K loaded (31.3 GB) and crashed on the first request ("Failed to allocate physical memory"). | Same rule: ≥ 1.5 GiB headroom |
 | An NVMe SSD controller error, and 2 s later the card fell off the bus during a model switch. `llama-server` hung, `docker stop` failed, removing the dead card from PCI led to soft lockups and a host stall. Cause open. | The sleeper never removes a card whose config space reads `0xffff` |
-| A card fell off the bus while idle. The wrapper kept picking it, and eleven starts in a row failed with HTTP 500 although the other card was free. After 38 minutes the Thunderbolt link came back by itself and the card worked again. | The wrapper skips a card in state `error`. The sleeper logs a warning for 45 minutes (`SELF_HEAL_S`) before it reports that a reboot is needed |
+| A card fell off the bus while idle. The wrapper kept picking it, and eleven starts in a row failed with HTTP 500 although the other card was free. After 38 minutes we recovered it by hand (remove the branch, power-cycle the enclosure). An earlier version of this page said that it came back by itself. | The wrapper skips a card in state `error`. The sleeper logs a warning for 45 minutes (`SELF_HEAL_S`) before it reports an error. Its message still says that a reboot is needed; the next row shows the way without one |
+| Two more losses on 24 December, one per card. One happened just after loading a model: the USB4 link stayed up and everything below the enclosure's top bridge read `0xffffffff`. The other happened under load: the Thunderbolt link dropped and came back within a second, but the card stayed dead. | It came back **without a host reboot**: check that no process and no driver thread still holds the card, remove the branch from PCI, power-cycle the enclosure, run a short generation test, then release the card. Our script took 115 s including the test. A watcher service runs it for the second card; it has not yet had to act on a real failure by itself. If something still holds the card, do not remove it from PCI: that froze the host once. The removal hung in the driver of the card's HDMI audio (`snd_hda_intel`), which we have blacklisted since |
+| Idle eGPU went to sleep and woke up again every few seconds (`pciehp: Timeout on hotplug command`, 24,666 log lines in one boot of the AMD host). On the Intel host a card was lost while idle in the same setting. | Runtime power management off for the whole path, see below. It does not explain every loss: both cards that fell off on 24 December had it disabled |
 | A card hung while being removed ("MMIO unreliable"), the next wake hung in rescan ("PCODE initialization timed out"). | Manual recovery: remove branch and enclosure bridge, power-cycle |
 | Over three days of measurement windows the engine-reset counter did not move. | Count real errors by pattern (`Engine reset`, `GT reset`, `GPU HANG`, `Fault response`, `CAT error`, `wedged`) from a journal cursor; ~30 harmless `xe` lines per wake ("failed to assign" for ROM/VF BARs) are normal |
+
+### Runtime power management off, from the enclosure to the card
+
+`pcieport` and `xe` set `power/control` back to `auto` when they bind, so the rule has to match `bind` as well as `add`:
+
+```
+ACTION=="add|bind", SUBSYSTEM=="pci", ATTR{vendor}=="0x8086", ATTR{device}=="0x5786|0xe2ff|0xe2f0|0xe2f1|0xe223", ATTR{power/control}="on"
+ACTION=="add|bind", SUBSYSTEM=="pci", ATTR{vendor}=="0x1b21", ATTR{device}=="0x2461", ATTR{power/control}="on"
+ACTION=="add", SUBSYSTEM=="thunderbolt", ATTR{device_name}=="TBT5|246x", ATTR{power/control}="on"
+```
+
+`8086:5786` is the bridge of the AG03, `1b21:2461` that of the AG02, the others are the switch on the card and
+the card itself. These rules run on the Intel host. On the AMD host a script sets the same values; there the messages stopped
+(20 in 30 s before, 0 in 60 s after).
 
 ## Measurement pitfalls
 

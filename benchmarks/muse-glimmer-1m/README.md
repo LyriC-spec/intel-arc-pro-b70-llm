@@ -37,7 +37,7 @@ Every error was a superseded code. The model found the relevant name but sometim
 
 ## Setup and memory
 
-Measured 21–22 December 2026 on a Ryzen 9 7940HS mini PC with one Arc Pro B70 in a Minisforum AG02 over USB4, PCIe 4.0 ×2 inside the enclosure. We used the patched SYCL v19 build based on llama.cpp b13085, Muse Glimmer 1.5 30B UD-Q4_K_XL, DFlash-2 with up to three draft tokens, medium reasoning, temperature 1.0, top-p 0.95 and top-k 64.
+Measured 21–22 December 2026 on a Ryzen 9 7940HS mini PC with one Arc Pro B70 in an Aoostar AG02 over USB4, PCIe 4.0 ×2 inside the enclosure. We used the patched SYCL v19 build based on llama.cpp b13085, Muse Glimmer 1.5 30B UD-Q4_K_XL, DFlash-2 with up to three draft tokens, medium reasoning, temperature 1.0, top-p 0.95 and top-k 64.
 
 We screened configurations using a 30.0 GiB ceiling on the sum of logged GPU buffers for the model, KV cache, compute and drafter. These are conservative estimates. The log counted a drafter compute buffer twice, overstating the sum by about 0.9 GiB at microbatch 1,024.
 
