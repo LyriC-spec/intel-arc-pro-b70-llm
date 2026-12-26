@@ -1,5 +1,7 @@
 # Qwen4-35B-A3B on one Arc Pro B70 and two Tesla T4s
 
+[Follow-up at 256K with Q8_0 KV cache](../qwen4-mtp-dflash-256k/README.md) includes tests at 240K and a near-full baseline check.
+
 **The decode lead changed with input length.** With seven MTP proposals, the B70 over USB4 v2 generated a 150-token list at 171.08 tokens/s after 4K input tokens. Two T4s reached 95.09. After 120K input tokens, the T4 pair led at 82.56 versus 65.70. Yet the B70 returned the complete answer about 37 seconds earlier because it read the document faster.
 
 [80 B70 requests](requests.csv) · [Paired results](paired.csv) · [T4 results and replay](https://github.com/LyriC-spec/tesla-t4-llm-benchmarks/tree/44609ebdfa50a597e6435efe3c64a7c85a6fad2e/benchmarks/qwen4-mtp-dflash/) · [Four separate startup checks](checks.csv) · [Batch check](large.csv) · [Offline comparison script](compare.py)

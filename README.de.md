@@ -5,6 +5,8 @@ Erfahrungen und Messwerte aus drei Monaten Betrieb von `llama.cpp` (SYCL) auf de
 Stromsparen und seit Dezember mit zwei Karten hinter einem Endpunkt. Die
 ausführliche Fassung ist englisch: [README.md](README.md).
 
+[Qwen4-35B-A3B mit 256k Kontext](benchmarks/qwen4-mtp-dflash-256k/README.md) (26.12.2026). Nach 240.000 Eingabetoken gab die B70 die Liste mit DFlash-2 Q8 und drei Vorschlägen mit **84,89 Token/s** aus. Die beiden T4 erreichten mit sieben MTP-Vorschlägen **71,11 Token/s**. Beim ersten Durchlauf zählte vor allem die Zeit zum Einlesen.
+
 [Qwen4-35B-A3B mit MTP und IncoAI DFlash-2](benchmarks/qwen4-mtp-dflash/README.md) (26.12.2026). Bei der Ausgabe einer Liste mit sieben MTP-Vorschlägen erreichte die B70 über USB4 v2 bei 4k **171,08 Token/s**, die beiden T4 zusammen **95,09**. Bei 120k lagen die T4 mit **82,56 Token/s** vor der B70 mit **65,70**. Die B70 las das Dokument schneller ein und lieferte die Antwort 37 Sekunden früher.
 
 **[Qwen3.8-27B mit MTP und DFlash-2 auf einer B70 und zwei Tesla T4](benchmarks/qwen38-mtp-dflash/README.md)** (26.12.2026).
