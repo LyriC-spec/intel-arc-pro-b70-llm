@@ -5,6 +5,8 @@ Erfahrungen und Messwerte aus drei Monaten Betrieb von `llama.cpp` (SYCL) auf de
 Stromsparen und seit Dezember mit zwei Karten hinter einem Endpunkt. Die
 ausführliche Fassung ist englisch: [README.md](README.md).
 
+[Ab wann übernimmt Qwen3-Next 80B alte Codes?](benchmarks/dual-b70-usb4-80b/revision-test/README.md) (26.12.2026). Bei 32k und 64k Eingabetoken erkannte das Modell alle Änderungen. Bei 128k gab es in einem der vier Testjournale alle vier alten Codes zurück. Die anderen drei Journale waren fehlerfrei.
+
 [Ein 80B-Modell auf zwei B70 über USB4 und USB4 v2](benchmarks/dual-b70-usb4-80b/README.md) (26.12.2026). Qwen3-Next-80B-A3B brauchte für eine Suchaufgabe mit 16k Eingabetoken auf beiden Karten zusammen **11,92 Sekunden**. Auf der vorderen Karte mit einem Teil der Experten im Arbeitsspeicher waren es **70,68 Sekunden**. Bei Qwen4 war eine Karte allein schneller.
 
 [Qwen4-35B-A3B mit 256k Kontext](benchmarks/qwen4-mtp-dflash-256k/README.md) (26.12.2026). Nach 240.000 Eingabetoken gab die B70 die Liste mit DFlash-2 Q8 und drei Vorschlägen mit **84,89 Token/s** aus. Die beiden T4 erreichten mit sieben MTP-Vorschlägen **71,11 Token/s**. Beim ersten Durchlauf zählte vor allem die Zeit zum Einlesen.

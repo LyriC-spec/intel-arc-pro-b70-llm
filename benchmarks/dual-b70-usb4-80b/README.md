@@ -40,6 +40,8 @@ At 32K context, all 336 lookup fields and 12 follow-ups passed across the six 80
 
 ## Long context on the pair
 
+[Follow-up at 32K, 64K and 128K](revision-test/README.md) checks when the model first returns superseded codes, with a fixed 256K window.
+
 **The 256K window fit with FP16 K and V, but the model missed seven of eight updates.** Using the 1:1 split, rear first, we set the context to 262,144 tokens. The KV cache took 3,072 MiB per card. Sampled resident memory peaked at 27,685 MiB on the rear card and 25,950 MiB on the front one. Both prompts finished without truncation.
 
 | Input tokens | Total (s) | Decode (tok/s) | Correct fields | Current codes among four updates | Follow-up |
