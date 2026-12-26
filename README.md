@@ -8,6 +8,8 @@ cards behind one endpoint.
 There is little first-hand B70 experience online yet. This is ours, including
 what went wrong.
 
+**[Qwen4-35B-A3B on one B70 and two T4s with MTP and DFlash-2](benchmarks/qwen4-mtp-dflash/README.md)** (26 December 2026). With seven MTP proposals, one B70 over USB4 v2 generated the list at 171.08 tok/s after 4K input tokens versus 95.09 on two T4s. At 120K the T4s led decode at 82.56 versus 65.70 tok/s. The B70 processed the input faster and finished the entire request 37 seconds sooner.
+
 **[Qwen3.8-27B with MTP and DFlash-2 on one B70 and two Tesla T4s](benchmarks/qwen38-mtp-dflash/README.md)** (26 December 2026).
 After 120K input tokens, MTP with seven proposals decoded at 45.67 tok/s on the B70
 over USB4 v2 and 32.78 on the pair. For the whole lookup including input processing,
