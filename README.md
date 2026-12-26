@@ -8,6 +8,12 @@ cards behind one endpoint.
 There is little first-hand B70 experience online yet. This is ours, including
 what went wrong.
 
+**[Qwen3.8-27B with MTP and DFlash-2 on one B70 and two Tesla T4s](benchmarks/qwen38-mtp-dflash/README.md)** (26 December 2026).
+After 120K input tokens, MTP with seven proposals decoded at 45.67 tok/s on the B70
+over USB4 v2 and 32.78 on the pair. For the whole lookup including input processing,
+the B70 took 208 s with DFlash Q4 and three proposals. The T4s did best at 457 s
+with speculation off. [Eight modes compared](benchmarks/qwen38-mtp-dflash/paired.csv).
+
 [3 vs 15 draft tokens at 256K and 512K](https://github.com/LyriC-spec/tesla-t4-llm-benchmarks/blob/main/benchmarks/muse-glimmer-1m/dflash15.md). With 15 proposals,
 the T4 pair decoded 49% and 20% faster, while the B70 decoded 23% and 43% slower.
 
@@ -167,8 +173,8 @@ two models) and [examples/llama-swap-two-cards-full.yaml](examples/llama-swap-tw
 | Runtime | Intel compute runtime 26.35.39758, IGC 2.41.5, Level Zero loader 1.32, oneAPI 2026.1.3 |
 | Serving | llama-swap in Docker, one `llama-server` per model |
 
-The December numbers (`b13537`) come from a third B70 on a Ryzen mini PC (7940HS, 32 GB,
-USB4, link at x2).
+The December tests on a third B70 used a Ryzen mini PC (7940HS, 32 GB,
+USB4, link at x2). The 40/80 Gbit/s comparison and the paired Qwen3.8 tests above used the MS-02 Ultra.
 
 Earlier (September–November) the card ran on other hosts: a UGREEN NAS with
 Thunderbolt and a Ryzen mini PC (AMD USB4). Several lessons below come from there.

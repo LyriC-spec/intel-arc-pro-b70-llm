@@ -5,6 +5,13 @@ Erfahrungen und Messwerte aus drei Monaten Betrieb von `llama.cpp` (SYCL) auf de
 Stromsparen und seit Dezember mit zwei Karten hinter einem Endpunkt. Die
 ausführliche Fassung ist englisch: [README.md](README.md).
 
+**[Qwen3.8-27B mit MTP und DFlash-2 auf einer B70 und zwei Tesla T4](benchmarks/qwen38-mtp-dflash/README.md)** (26.12.2026).
+Bei rund 120.000 Eingabetoken erzeugte die B70 über USB4 v2 mit sieben MTP-Vorschlägen
+45,67 Token/s, die T4 zusammen 32,78. Für das neue Dokument einschließlich der kurzen
+Antwort brauchte die B70 mit DFlash Q4 und drei Vorschlägen 208 Sekunden.
+Die beiden T4 waren ohne Vorschläge mit 457 Sekunden am schnellsten.
+[Alle acht Einstellungen und Messwerte](benchmarks/qwen38-mtp-dflash/paired.csv).
+
 [DFlash-2 mit 3 oder 15 Vorschlagstoken bei 256K und 512K](https://github.com/LyriC-spec/tesla-t4-llm-benchmarks/blob/main/benchmarks/muse-glimmer-1m/dflash15.md).
 Mit 15 Vorschlägen schrieben die beiden T4 rund 49 % und 20 % schneller,
 die B70 dagegen 23 % und 43 % langsamer.
