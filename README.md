@@ -8,6 +8,8 @@ cards behind one endpoint.
 There is little first-hand B70 experience online yet. This is ours, including
 what went wrong.
 
+**[One 80B model across two B70 eGPUs over USB4 and USB4 v2](benchmarks/dual-b70-usb4-80b/README.md)** (26 December 2026). A 16K Qwen3-Next-80B-A3B lookup took **11.92 s** with a 1:1 layer split versus **70.68 s** on the front card with CPU expert offload. With Qwen4, one B70 finished sooner. Includes the 256K context check, request data and replay scripts.
+
 **[Qwen4-35B-A3B with a 256K context](benchmarks/qwen4-mtp-dflash-256k/README.md)** (26 December 2026). After 240K input tokens, the B70 generated the list at **84.89 tok/s** with DFlash-2 Q8 and three proposals. Two T4s reached **71.11 tok/s** with seven MTP proposals. Input processing dominated the time to a complete answer on a fresh document.
 
 **[Qwen4-35B-A3B on one B70 and two T4s with MTP and DFlash-2](benchmarks/qwen4-mtp-dflash/README.md)** (26 December 2026). With seven MTP proposals, one B70 over USB4 v2 generated the list at 171.08 tok/s after 4K input tokens versus 95.09 on two T4s. At 120K the T4s led decode at 82.56 versus 65.70 tok/s. The B70 processed the input faster and finished the entire request 37 seconds sooner.
