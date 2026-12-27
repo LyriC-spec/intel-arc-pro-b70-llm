@@ -21,9 +21,9 @@ def key(row):
     return row['target'], row['seed']
 
 
-def paired(ref, rows):
+def paired(ref, rows, control=False):
     reference = {key(r): r for r in ref}
-    assert len(reference) == len(ref) == 30
+    assert len(reference) == len(ref) == (6 if control else 30)
     assert len(rows) == len(ref) and {key(r) for r in rows} == set(reference)
     for r in rows:
         other = reference[key(r)]
@@ -33,8 +33,8 @@ def paired(ref, rows):
         assert r['elapsed_s'] > 0 and r['generated'] > 0 and r['decode_tps'] > 0
 
 
-def compare(model, ref, rows):
-    paired(ref, rows)
+def compare(model, ref, rows, control=False):
+    paired(ref, rows, control)
     details = [v for r in rows for v in evaluate(r)]
     output = []
     for summary in summarize(rows, details):
@@ -66,9 +66,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repeat', type=int, choices=sorted({r['target'] for r in ref}),
                         help='send one target length to the running server on localhost:18886')
+    parser.add_argument('--control', action='store_true', help='with --repeat, use the longer control journals')
     args = parser.parse_args()
     if args.repeat:
-        repeat([r for r in ref if r['target'] == args.repeat])
+        source = read(HERE / '27B-control.jsonl') if args.control else ref
+        selected = [r for r in source if r['target'] == args.repeat]
+        if not selected:
+            parser.error('Control targets are 131072 and 240000')
+        repeat(selected)
         return
     summary = []
     for model in ('27B', '35B', '80B'):
@@ -78,6 +83,21 @@ def main():
         save(f'{model}-fields.csv', details)
         print(model, len(rows), 'journals,', len(details), 'answers including follow-ups')
     save('summary.csv', sorted(summary, key=lambda x: (x['target'], x['model'])))
+    controls = []
+    matched = read(HERE/'27B-control.jsonl')
+    for model in ('27B', '35B'):
+        rows = read(HERE/f'{model}-control.jsonl')
+        table, details = compare(model, matched, rows, control=True)
+        for r in rows:
+            assert r['target'] in (131072, 240000)
+            assert abs(r['target'] - r['prompt']) < 512
+            original = next(o for o in ref if key(o) == key(r))
+            assert original['rows'] < r['rows']
+            for a,b in zip(evaluate(original), evaluate(r)):
+                assert all(a[k] == b[k] for k in ('place','previous','expected','task'))
+        save(f'{model}-control-fields.csv', details)
+        controls.extend(table)
+    save('control.csv', sorted(controls, key=lambda x: (x['target'], x['model'])))
 
 
 if __name__ == '__main__':

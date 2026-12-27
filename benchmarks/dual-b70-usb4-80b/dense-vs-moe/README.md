@@ -37,6 +37,25 @@ Each cell gives **seconds to the complete list / decode tokens per second**, ave
 | 128K | 216.41 / 18.00 | 122.24 / 45.85 | 109.88 / 52.07 |
 | 240,000 | 471.72 / 14.04 | 297.93 / 35.38 | 247.39 / 39.86 |
 
+## Control at similar token counts
+
+The tokenizer difference raised a question. Would the two smaller models still find the revisions if they had to process as many tokens as the 80B? **Both found all 24 revisions across the six longer journals.** All 84 fields and six follow-ups per model were correct.
+
+We added filler rows for the 27B and 35B, keeping their texts identical to each other. The sites, codes, replacements and follow-up site matched the corresponding 80B journals. The absolute positions and the order of the requested sites can change. This comparison aligns token budgets approximately and changes the document. It cannot isolate token count as the cause of the 80B misses.
+
+| Target | Model | Actual prompt tokens | Current codes | Seconds per list | Decode (tok/s) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 128K | 27B | 131,053–131,147 | 16/16 | 244.65 | 16.85 |
+| 128K | 35B | 131,064–131,158 | 16/16 | 140.16 | 44.44 |
+| 128K | 80B reference | 131,037–131,068 | 12/16 | 109.88 | 52.07 |
+| 240,000 | 27B | 240,009–240,017 | 8/8 | 538.61 | 13.97 |
+| 240,000 | 35B | 240,020–240,028 | 8/8 | 347.59 | 34.75 |
+| 240,000 | 80B reference | 239,937–239,945 | 1/8 | 247.39 | 39.86 |
+
+The 80B rows repeat the original reference. The other four rows are additional measurements and are excluded from the 30-journal totals.
+
+[Control summary](control.csv) · [27B responses](27B-control.jsonl) · [35B responses](35B-control.jsonl) · [27B fields](27B-control-fields.csv) · [35B fields](35B-control-fields.csv)
+
 ## Method
 
 The [journal generator](../journal.py) inserts four codes that are later replaced and eight that stay current. It also asks about two sites that never occur. Each of the four seeds (41–44) uses the same codes across the first seven lengths. The 240,000 group uses only 41 and 42. A repeated earlier code must match that site's old value exactly. Missing, ambiguous and unrelated replies count separately. The follow-up asks about one changed site and is scored separately because it can repeat an error from the list.
@@ -67,4 +86,11 @@ In another terminal, choose a reference group by target. The replay warms up the
 ```bash
 python3 compare.py --repeat 131072
 python3 compare.py --repeat 240000
+```
+
+For the longer control journals use either smaller model and add `--control`. For the 80B reference use the original commands above.
+
+```bash
+python3 compare.py --repeat 131072 --control
+python3 compare.py --repeat 240000 --control
 ```
