@@ -2,6 +2,8 @@
 
 **At every tested length through 120K, Qwen3-Next picked all 16 current codes. At 128K, it returned four earlier codes, all in the same journal.** A pooled score of 52/56 hides that one document lost every update while three others were entirely correct.
 
+[Compare these journals against Qwen3.8-27B and Qwen4-35B](../dense-vs-moe/README.md). Both smaller models found all 120 revisions on the same text.
+
 [Per-field results](fields.csv) · [Raw synthetic responses](responses.jsonl) · [Summary](summary.csv) · [Offline checks and replay](check.py) · [Two B70 setup](../README.md)
 
 ![Current and previous code choices by input length and journal seed](revisions.svg)
