@@ -1,0 +1,12 @@
+{"model": "Coder", "task": "merge", "passed": 8, "total": 8, "checks": [true, true, true, true, true, true, true, true]}
+{"model": "Coder", "task": "versions", "passed": 7, "total": 8, "checks": [true, true, false, true, true, true, true, true]}
+{"model": "Coder", "task": "schedule", "passed": 0, "total": 8, "checks": [false, false, false, false, false, false, false, false]}
+{"model": "Coder", "task": "window", "passed": 0, "total": 8, "checks": [false, false, false, false, false, false, false, false]}
+{"model": "Coder", "task": "patch", "passed": 5, "total": 8, "checks": [true, true, true, false, false, true, true, false]}
+{"model": "Coder", "task": "sql", "passed": 5, "total": 5}
+{"model": "35B", "task": "merge", "passed": 0, "total": 8, "checks": [false, false, false, false, false, false, false, false]}
+{"model": "35B", "task": "versions", "passed": 8, "total": 8, "checks": [true, true, true, true, true, true, true, true]}
+{"model": "35B", "task": "schedule", "passed": 0, "total": 8, "checks": [false, false, false, false, false, false, false, false]}
+{"model": "35B", "task": "window", "passed": 0, "total": 8, "checks": [false, false, false, false, false, false, false, false]}
+{"model": "35B", "task": "patch", "passed": 0, "total": 8, "checks": [false, false, false, false, false, false, false, false]}
+{"model": "35B", "task": "sql", "passed": 5, "total": 5}

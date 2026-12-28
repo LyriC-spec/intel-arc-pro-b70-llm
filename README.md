@@ -8,6 +8,8 @@ cards behind one endpoint.
 There is little first-hand B70 experience online yet. This is ours, including
 what went wrong.
 
+**[Qwen3-Coder-Next vs Qwen4-35B on two B70 cards](benchmarks/dual-b70-usb4-80b/coder-next/README.md)** (28 December 2026). Both solved two of six programming tasks directly and four after removing Markdown fences. On the two longest identical logs Coder-Next returned seven old codes and Qwen4 returned none.
+
 **[Qwen4-35B at 512K and one million tokens on two B70 cards](benchmarks/dual-b70-usb4-80b/long-qwen4/README.md)** (28 December 2026). All 16 revisions were correct. One unchanged location was wrong at 512K. At a million tokens both lists were perfect and took about 70 minutes each with FP16 K/V.
 
 **[Dense vs MoE on two B70 cards](benchmarks/dual-b70-usb4-80b/dense-vs-moe/README.md)** (27 December 2026). Qwen3.8-27B and Qwen4-35B both found all 120 revisions in 30 identical journals. On the two longest texts Qwen4 finished in 298 seconds on average and the 27B in 472. Qwen3-Next-80B took 247 seconds and missed seven of eight revisions on those texts.

@@ -2,6 +2,8 @@
 
 **Qwen4 returned all eight revised codes at each length.** At 512K it copied a correct code to a second, wrong location. At one million tokens it got all 28 fields right across two lists. Reading the million-token journal and returning the list took **70 minutes 10 seconds** on average. A follow-up using that history took about two seconds.
 
+[Coder-Next vs Qwen4 on the same journals and six programming tasks](../coder-next/README.md) includes both direct and Markdown-stripped test results.
+
 [Answers and timings](responses.jsonl) · [Every field](fields.csv) · [Summary](summary.csv) · [Launch settings](launch.sh) · [Model hashes](models.sha256)
 
 | Input tokens including template | Correct fields | Current revisions | Old codes | Correct follow-ups | Input tok/s | Decode tok/s | List time | Follow-up |
