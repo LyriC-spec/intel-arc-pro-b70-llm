@@ -5,6 +5,8 @@ Erfahrungen und Messwerte aus drei Monaten Betrieb von `llama.cpp` (SYCL) auf de
 Stromsparen und seit Dezember mit zwei Karten hinter einem Endpunkt. Die
 ausführliche Fassung ist englisch: [README.md](README.md).
 
+[Qwen4-35B mit 512k und einer Million Token auf zwei B70](benchmarks/dual-b70-usb4-80b/long-qwen4/README.md) (28.12.2026). Alle 16 Änderungen stimmten. Bei 512k verwechselte das Modell einmal zwei Orte. Bei einer Million Token stimmten alle 28 Felder. Eine Liste dauerte mit FP16 rund 70 Minuten.
+
 [Dense und MoE auf zwei B70 im Vergleich](benchmarks/dual-b70-usb4-80b/dense-vs-moe/README.md) (27.12.2026). Qwen3.8-27B und Qwen4-35B erkannten alle 120 Änderungen in denselben 30 Journalen. Bei den zwei längsten Texten brauchte Qwen4 im Mittel 298 Sekunden und das 27B 472 Sekunden. Qwen3-Next-80B war nach 247 Sekunden fertig und übersah sieben von acht Änderungen.
 
 [Ab wann übernimmt Qwen3-Next 80B alte Codes?](benchmarks/dual-b70-usb4-80b/revision-test/README.md) (26./27.12.2026). Bei 32k, 64k, 96k, 112k und 120k Eingabetoken erkannte das Modell alle Änderungen. Bei 128k gab es in einem der vier Testjournale alle vier alten Codes zurück. Die anderen drei Journale waren fehlerfrei.

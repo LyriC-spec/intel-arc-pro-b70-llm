@@ -40,6 +40,8 @@ At 32K context, all 336 lookup fields and 12 follow-ups passed across the six 80
 
 ## Long context on the pair
 
+[Qwen4 at 512K and one million tokens](long-qwen4/README.md) returned all 16 revisions correctly and mixed up one unchanged location at 512K.
+
 [Dense vs MoE on the same 30 journals](dense-vs-moe/README.md) compares retrieval accuracy and response time for Qwen3.8-27B, Qwen4-35B and Qwen3-Next-80B.
 
 [Follow-up at 32K, 64K and 128K](revision-test/README.md) checks when the model first returns superseded codes, with a fixed 256K window.
