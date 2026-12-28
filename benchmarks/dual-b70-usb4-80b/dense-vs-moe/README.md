@@ -2,6 +2,8 @@
 
 **Qwen4-35B-A3B and Qwen3.8-27B found all 120 revised codes across the same 30 German journals.** On the two longest texts, Qwen4 finished the list in 298 seconds on average, compared with 472 seconds for the dense 27B. Qwen3-Next-80B took 247 seconds and returned seven superseded values out of eight revisions on those two texts.
 
+[Coder-Next beyond its native context](../coder-yarn/README.md) fit one million tokens with YaRN and Q8 K/V on the same two B70 cards. It got 16/28 fields right at each length.
+
 [Coder-Next vs Qwen4 on the same journals and six programming tasks](../coder-next/README.md) includes both direct and Markdown-stripped test results.
 
 [Qwen4 at 512K and one million tokens](../long-qwen4/README.md) returned all 16 revisions correctly and mixed up one unchanged location at 512K.

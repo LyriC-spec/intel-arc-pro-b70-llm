@@ -8,6 +8,8 @@ cards behind one endpoint.
 There is little first-hand B70 experience online yet. This is ours, including
 what went wrong.
 
+**[Qwen3-Coder-Next at 512K and one million tokens](benchmarks/dual-b70-usb4-80b/coder-yarn/README.md)** (28 December 2026). YaRN and Q8 K/V fit on two B70 cards at a 47,53 split. At one million tokens it decoded at 16.44 tok/s but got 16 of 28 fields right. Qwen4 got all 28.
+
 **[Qwen3-Coder-Next vs Qwen4-35B on two B70 cards](benchmarks/dual-b70-usb4-80b/coder-next/README.md)** (28 December 2026). Both solved two of six programming tasks directly and four after removing Markdown fences. On the two longest identical logs Coder-Next returned seven old codes and Qwen4 returned none.
 
 **[Qwen4-35B at 512K and one million tokens on two B70 cards](benchmarks/dual-b70-usb4-80b/long-qwen4/README.md)** (28 December 2026). All 16 revisions were correct. One unchanged location was wrong at 512K. At a million tokens both lists were perfect and took about 70 minutes each with FP16 K/V.
