@@ -1,0 +1,170 @@
+[
+  {
+    "target": 2048,
+    "seed": 41,
+    "rows": 39,
+    "input_sha256": "94ad2cc259c25653e92462799ce3cd0c611c907e0f651b0dc29c5f0ccc94665b",
+    "reference_tokens": 2072
+  },
+  {
+    "target": 2048,
+    "seed": 42,
+    "rows": 39,
+    "input_sha256": "6187fc6d65866999b2a1341977ee1033bd189dd9a5c3d29865a13355c6c4d88b",
+    "reference_tokens": 2071
+  },
+  {
+    "target": 2048,
+    "seed": 43,
+    "rows": 39,
+    "input_sha256": "3056dde01333474626fe6681d9edc608facf898ead1708184115a68ca6b0d8d0",
+    "reference_tokens": 2076
+  },
+  {
+    "target": 2048,
+    "seed": 44,
+    "rows": 39,
+    "input_sha256": "03efe5057de55cba869bf7a9d4785d6ca23e416bbc484e00d753056e570ab0b6",
+    "reference_tokens": 2076
+  },
+  {
+    "target": 32768,
+    "seed": 41,
+    "rows": 791,
+    "input_sha256": "b05e8e1557de8a1b73cc191c67e64726d7dfaad9ec071ad53d39cb4c760171d9",
+    "reference_tokens": 32744
+  },
+  {
+    "target": 32768,
+    "seed": 42,
+    "rows": 791,
+    "input_sha256": "2c0ba17b3b9f6cb38587fed5c9b2a8b21d96802f75e9b024b2b5cc7cffed4b80",
+    "reference_tokens": 32743
+  },
+  {
+    "target": 32768,
+    "seed": 43,
+    "rows": 791,
+    "input_sha256": "3fad9b2da88d593a522b2b01bfff5ca71b4ae4f75e323f718cc3aba1f739596a",
+    "reference_tokens": 32733
+  },
+  {
+    "target": 32768,
+    "seed": 44,
+    "rows": 791,
+    "input_sha256": "a5c703823c502af5285281c1936303916ccfaf9e34c1d3e22bf2715c6930d57e",
+    "reference_tokens": 32733
+  },
+  {
+    "target": 65536,
+    "seed": 41,
+    "rows": 1595,
+    "input_sha256": "c1c08037ffe02b9877a48c9b29d2418e7bb7fc70ec50f1bb7dd2743b7ebee1ec",
+    "reference_tokens": 65560
+  },
+  {
+    "target": 65536,
+    "seed": 42,
+    "rows": 1595,
+    "input_sha256": "8764309892c1d81275c1567921812f6c4d07ff36fd04ae548ad365291afb1bae",
+    "reference_tokens": 65559
+  },
+  {
+    "target": 65536,
+    "seed": 43,
+    "rows": 1594,
+    "input_sha256": "d8823ec56ac13e9d42369e9058c4e503ee18a70e173504ee4938a4844bac913c",
+    "reference_tokens": 65498
+  },
+  {
+    "target": 65536,
+    "seed": 44,
+    "rows": 1594,
+    "input_sha256": "c1dfe03eedb94c12ef1be40012e94b6b6fea8ac0e5d96638dd2d349e9c29a078",
+    "reference_tokens": 65498
+  },
+  {
+    "target": 131072,
+    "seed": 41,
+    "rows": 3201,
+    "input_sha256": "fd5e33424c667450ee99f002528ac6f7e0051df7d7612bbd5ebc453eebb43413",
+    "reference_tokens": 131077
+  },
+  {
+    "target": 131072,
+    "seed": 42,
+    "rows": 3201,
+    "input_sha256": "75066403f8377417aa7fb38993e459566bf2b1795583c8eea6d6186e8d349681",
+    "reference_tokens": 131076
+  },
+  {
+    "target": 131072,
+    "seed": 43,
+    "rows": 3201,
+    "input_sha256": "68264d7a268e7dadd698627cc9608a622388b0e55a38f59e04369fce3f1a1171",
+    "reference_tokens": 131081
+  },
+  {
+    "target": 131072,
+    "seed": 44,
+    "rows": 3201,
+    "input_sha256": "c078f0c2432bfcdbdeb9778a957f8dadae165f7bef49001c359d7139b9a2c1e9",
+    "reference_tokens": 131081
+  },
+  {
+    "target": 196608,
+    "seed": 41,
+    "rows": 4808,
+    "input_sha256": "08a798e872c2bf028449ef33b6c775af5fe82e1eb291619e65effab1dfb0e3eb",
+    "reference_tokens": 196651
+  },
+  {
+    "target": 196608,
+    "seed": 42,
+    "rows": 4808,
+    "input_sha256": "f682ef14a3ed698d131bcbf0914fa8f3d4a1bc83d27af4bc43e9db6de7b8ee08",
+    "reference_tokens": 196650
+  },
+  {
+    "target": 196608,
+    "seed": 43,
+    "rows": 4807,
+    "input_sha256": "2ff41dddf02eb80d4e565a70a483d67260687e8c87be404e73343c91b488b573",
+    "reference_tokens": 196624
+  },
+  {
+    "target": 196608,
+    "seed": 44,
+    "rows": 4807,
+    "input_sha256": "2c2790511e143c68483dd25da38a9b291af45718d341a9612bdeb12730b455f9",
+    "reference_tokens": 196624
+  },
+  {
+    "target": 240000,
+    "seed": 41,
+    "rows": 5871,
+    "input_sha256": "2c99676fb6ef1bfdbf90f4c5b7842d0d67bf566a262dcdb4311fbeb1acdc2068",
+    "reference_tokens": 240013
+  },
+  {
+    "target": 240000,
+    "seed": 42,
+    "rows": 5870,
+    "input_sha256": "8de93901e38fd5c0e1a4dfbc7a4f66b06b81001c1befd498a8a4c5ea776e92e4",
+    "reference_tokens": 239971
+  },
+  {
+    "target": 240000,
+    "seed": 43,
+    "rows": 5870,
+    "input_sha256": "a70166eafe40cc4784c70b35c72d99d971815353764f9ea3744f2ce5b8b7ead1",
+    "reference_tokens": 240025
+  },
+  {
+    "target": 240000,
+    "seed": 44,
+    "rows": 5870,
+    "input_sha256": "efcd74e98e492876df64c99b00efed7f783d5e6caa07f69f1ce2e274746c4ffc",
+    "reference_tokens": 240025
+  }
+]

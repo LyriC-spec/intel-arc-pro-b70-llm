@@ -2,6 +2,8 @@
 
 **For a long log with corrections, Qwen4 kept the latest values more reliably.** Both models answered all fields correctly through the 128K pair. On the two longest identical texts Coder-Next finished 36 seconds sooner on average, but returned seven old codes out of eight revisions. Qwen4 returned all eight current codes.
 
+[Python API changes across 96 responses](../api-revisions/README.md) compares all four models through 240K and separates retired calls from formatting and import errors.
+
 [Coder-Next beyond its native context](../coder-yarn/README.md) fit one million tokens with YaRN and Q8 K/V on the same two B70 cards. It got 16/28 fields right at each length.
 
 **For six short programming prompts, both solved two tasks exactly as requested.** Removing only the outer Markdown fences raised both to four. Across the 45 individual checks, Coder-Next passed more, especially because it used the requested function name for the sliding window.

@@ -5,6 +5,8 @@ Erfahrungen und Messwerte aus drei Monaten Betrieb von `llama.cpp` (SYCL) auf de
 Stromsparen und seit Dezember mit zwei Karten hinter einem Endpunkt. Die
 ausführliche Fassung ist englisch: [README.md](README.md).
 
+[Welche Qwen-Modelle verwenden bei 240k noch alte Funktionsnamen?](benchmarks/dual-b70-usb4-80b/api-revisions/README.md) (29.12.2026). Qwen3-Next griff bei zwei von vier langen Aufgaben auf die alte Funktion zurück. Coder-Next nutzte in allen 24 Antworten die aktuelle Schnittstelle. Fehlende Importe und Markdown sind getrennt ausgewertet.
+
 [Qwen3-Coder-Next mit 512k und einer Million Token](benchmarks/dual-b70-usb4-80b/coder-yarn/README.md) (28.12.2026). Mit YaRN und Q8 für den KV-Cache passte eine Million Token auf zwei B70. Coder-Next lieferte 16,44 Token/s und 16 von 28 richtige Angaben. Bei Qwen4 stimmten alle 28.
 
 [Qwen3-Coder-Next und Qwen4-35B auf zwei B70](benchmarks/dual-b70-usb4-80b/coder-next/README.md) (28.12.2026). Beide lösten zwei von sechs Programmieraufgaben direkt und vier nach Entfernen der Markdown-Zeilen. In den beiden längsten identischen Journalen gab Coder-Next sieben veraltete Codes aus, Qwen4 keinen.

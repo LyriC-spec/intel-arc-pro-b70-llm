@@ -8,6 +8,8 @@ cards behind one endpoint.
 There is little first-hand B70 experience online yet. This is ours, including
 what went wrong.
 
+**[Do four Qwen models still call a retired Python API at 240K?](benchmarks/dual-b70-usb4-80b/api-revisions/README.md)** (29 December 2026). Next Instruct used a retired function twice in four long tasks. Coder-Next used the current API in all 24 implementations. The report separates stale calls, missing imports and Markdown fences.
+
 **[Qwen3-Coder-Next at 512K and one million tokens](benchmarks/dual-b70-usb4-80b/coder-yarn/README.md)** (28 December 2026). YaRN and Q8 K/V fit on two B70 cards at a 47,53 split. At one million tokens it decoded at 16.44 tok/s but got 16 of 28 fields right. Qwen4 got all 28.
 
 **[Qwen3-Coder-Next vs Qwen4-35B on two B70 cards](benchmarks/dual-b70-usb4-80b/coder-next/README.md)** (28 December 2026). Both solved two of six programming tasks directly and four after removing Markdown fences. On the two longest identical logs Coder-Next returned seven old codes and Qwen4 returned none.

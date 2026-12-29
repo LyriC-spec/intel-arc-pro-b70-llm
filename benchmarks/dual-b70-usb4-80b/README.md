@@ -46,6 +46,8 @@ At 32K context, all 336 lookup fields and 12 follow-ups passed across the six 80
 
 [Coder-Next beyond its native context](coder-yarn/README.md) fit one million tokens with YaRN and Q8 K/V on the same two B70 cards. It got 16/28 fields right at each length.
 
+[Python API changes across 96 responses](api-revisions/README.md) compares all four models through 240K and separates retired calls from formatting and import errors.
+
 [Dense vs MoE on the same 30 journals](dense-vs-moe/README.md) compares retrieval accuracy and response time for Qwen3.8-27B, Qwen4-35B and Qwen3-Next-80B.
 
 [Follow-up at 32K, 64K and 128K](revision-test/README.md) checks when the model first returns superseded codes, with a fixed 256K window.
