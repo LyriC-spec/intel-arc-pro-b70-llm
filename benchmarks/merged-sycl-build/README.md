@@ -42,6 +42,8 @@ Twelve codes hidden in a German text, tokens per second for prefill / decode. On
 | Gemma 4 31B | 177,716 | 468 / 46.3 | 481 / 47.8 |
 | Qwen3.8 27B | 108,950 | 840 / 49.1 | 897 / 49.9 |
 
+[Long-context results](long-context.csv) include one row per build for the longest input tested with each model. `target_tokens` is the requested length and `prompt_tokens` is the actual input length. The test used seed 42 and allowed 6,000 output tokens. It counted each location whose name appeared followed by its correct five-digit code.
+
 The answers are lists of codes, which suits speculative decoding. Do not read the decode column as typical speed.
 
 ## Accuracy
@@ -54,6 +56,10 @@ KL divergence at a context of 2,048 tokens. Lower is better. The reference is th
 | Ornith 1.5 35B-A3B | 0.0167 / 0.0143 | 0.0353 / 0.0353 |
 | Inkling 2 Mini | 0.0030 / 0.0029 | 0.0046 / 0.0041 |
 | Muse Glimmer 1.5 30B | 0.0004 / 0.0004 | 0.0009 / 0.0008 |
+
+[KL results](accuracy.csv) include 20 run means at six decimal places. The table uses FP32 reference 1. Reference 2 is a separate CPU build for Qwen4. Each row gives the mean over the indicated chunks. Individual chunk scores are unavailable in these records.
+
+Both CSVs were transcribed from the DXP measurement notes and the published tables. They cover the results in these two tables. Full machine logs and intermediate input lengths are excluded. `ours` is the previous patched build (v21). `merged` identifies GEM6 or GEM7 as described under [Setup](#setup). Run [`python3 check_tables.py`](check_tables.py) in this directory to check both tables against the CSVs.
 
 At batch 4 the Qwen4 value halves and the Inkling value drops slightly (0.00464 ± 0.00010 to 0.00406 ± 0.00011). The other differences are not clear. Ornith at batch 2048, for example, has errors of ±0.0014 and ±0.0008.
 
