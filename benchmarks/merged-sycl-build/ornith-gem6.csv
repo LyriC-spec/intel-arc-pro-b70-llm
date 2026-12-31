@@ -1,0 +1,7 @@
+model,build,version,kv,target_tokens,prompt_tokens,found,total,prefill_tok_s,decode_tok_s,vram_gib
+Ornith-1.5-35B,ours,v21,f16,60000,59351,12,12,2771,75.0,29.02
+Ornith-1.5-35B,merged,GEM6,f16,60000,59351,12,12,3406,88.9,29.22
+Ornith-1.5-35B,ours,v21,f16,130000,128491,12,12,2206,69.1,29.02
+Ornith-1.5-35B,merged,GEM6,f16,130000,128491,12,12,2703,60.6,29.22
+Ornith-1.5-35B,ours,v21,f16,230000,227310,12,12,1684,51.1,29.02
+Ornith-1.5-35B,merged,GEM6,f16,230000,227310,12,12,2058,41.8,29.22

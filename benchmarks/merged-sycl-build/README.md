@@ -42,7 +42,9 @@ Twelve codes hidden in a German text, tokens per second for prefill / decode. On
 | Gemma 4 31B | 177,716 | 468 / 46.3 | 481 / 47.8 |
 | Qwen3.8 27B | 108,950 | 840 / 49.1 | 897 / 49.9 |
 
-[Long-context results](long-context.csv) include one row per build for the longest input tested with each model. `target_tokens` is the requested length and `prompt_tokens` is the actual input length. The test used seed 42 and allowed 6,000 output tokens. It counted each location whose name appeared followed by its correct five-digit code.
+[Long-context results](long-context.csv) cover all 34 runs at 17 model and length combinations. The table shows the longest input per model. The logger rounded prefill to whole tokens/s and decode to one decimal place. `vram_gib` is the largest VRAM figure across DRM file descriptors sampled after the response. It does not measure peak usage over time. `target_tokens` is the requested length and `prompt_tokens` is the actual input length. The test used seed 42 and allowed 6,000 output tokens. It counted each location whose name appeared followed by its correct five-digit code.
+
+[Earlier Ornith runs](ornith-gem6.csv) show why we repeated this comparison. With 128,491 input tokens, GEM6 generated 60.6 tok/s and GEM7 reached 82.0. At 227,310 tokens the figures were 41.8 and 58.5. Each series has its own v21 baseline. Only the GEM7 series enters the table above.
 
 The answers are lists of codes, which suits speculative decoding. Do not read the decode column as typical speed.
 
@@ -57,9 +59,9 @@ KL divergence at a context of 2,048 tokens. Lower is better. The reference is th
 | Inkling 2 Mini | 0.0030 / 0.0029 | 0.0046 / 0.0041 |
 | Muse Glimmer 1.5 30B | 0.0004 / 0.0004 | 0.0009 / 0.0008 |
 
-[KL results](accuracy.csv) include 20 run means at six decimal places. The table uses FP32 reference 1. Reference 2 is a separate CPU build for Qwen4. Each row gives the mean over the indicated chunks. Individual chunk scores are unavailable in these records.
+[KL results](accuracy.csv) include 20 run means at six decimal places. The table uses FP32 reference 1. Reference 2 is a separate CPU build for Qwen4. Each row gives the mean over the indicated chunks. `same_top_pct` is the percentage of positions where the highest-ranked token agreed with the CPU reference. The two `plus_minus` fields preserve the ± values reported by `llama-perplexity` for KL divergence and agreement (percentage points). The logger saved run summaries only.
 
-Both CSVs were transcribed from the DXP measurement notes and the published tables. They cover the results in these two tables. Full machine logs and intermediate input lengths are excluded. `ours` is the previous patched build (v21). `merged` identifies GEM6 or GEM7 as described under [Setup](#setup). Run [`python3 check_tables.py`](check_tables.py) in this directory to check both tables against the CSVs.
+We exported these measurements from the DXP test log for 30 December 2026. Each CSV row represents a single run. We kept both Qwen4 references with Q8 K/V and excluded separate f16 K/V experiments and preliminary KL runs. `ours` is the previous patched build (v21). `merged` identifies GEM6 or GEM7 as described under [Setup](#setup). Run [`python3 check_tables.py`](check_tables.py) in this directory to check both tables against the CSVs.
 
 At batch 4 the Qwen4 value halves and the Inkling value drops slightly (0.00464 ± 0.00010 to 0.00406 ± 0.00011). The other differences are not clear. Ornith at batch 2048, for example, has errors of ±0.0014 and ±0.0008.
 
