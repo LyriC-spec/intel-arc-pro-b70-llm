@@ -26,7 +26,7 @@ The long prompts have 8,475 to 9,810 and 76,592 to 88,215 tokens, depending on t
 **Who gained what:**
 
 * **Qwen4: JF3Env.** In a separate back-to-back run the fork alone read the 86K prompt at 2,115 tok/s and the merge at 2,110 and 2,115. Both generated 228 tok/s behind it. Part of the prefill gain is a switch: `GGML_SYCL_LIGHTNING_INDEXER` is off by default in b13735 and was off in our previous build. With it on, that build read the long prompt at 1,831 tok/s in a separate run.
-* **Ornith: mostly JF3Env.** Our kernel for attention heads of size 256 matters from 64K cells on. Without it the merge generates 75.7 instead of 89.4 tok/s at 86K. We did not measure the fork alone with Ornith.
+* **Ornith:** At 86K tokens, the previous build generated 74.3 tok/s. The first merged build reached 75.7 tok/s. Restoring our attention kernel for head size 256 in the final merge brought that to 89.4 tok/s. This kernel also ran in the previous build and applies from 65,536 cells onward. We did not test JF3Env’s fork alone with Ornith, so we cannot separate its contribution from the other changes.
 * **Inkling: the prefill gain is ours.** We kept our prompt-processing kernels and now fill the masks and relative-position tables on the card. That last step took the 83K prompt from 957 to 1,066 tok/s, and Ornith's 86K prompt from 2,929 to 3,135.
 
 ### Long texts
