@@ -109,6 +109,8 @@ used v19 and up to 971K input tokens. The 1M window ran only with q8_0 KV in tha
   at temperature 0.
 * KL divergence against CPU logits for nine models, at batch size 2048 and 4: within the
   statistical error of our previous build.
+  **Note (2026-12-31):** the reference was a CPU run of the quantized file, which rounds too.
+  An FP32 reference is better, see [the merged build](../benchmarks/merged-sycl-build/README.md#accuracy).
 * 240K-token needle test with Muse Glimmer 1.5 and Qwen4: 14 of 14 in all three texts.
 * Our tool-use test: Muse Glimmer 1.5 76 of 76 decisions, Qwen4 72 of 76.
 

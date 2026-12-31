@@ -5,6 +5,11 @@ Erfahrungen und Messwerte aus drei Monaten Betrieb von `llama.cpp` (SYCL) auf de
 Stromsparen und seit Dezember mit zwei Karten hinter einem Endpunkt. Die
 ausführliche Fassung ist englisch: [README.md](README.md).
 
+**[SYCL-Kerne von JF3Env mit unserem Stand vereint](benchmarks/merged-sycl-build/README.md)** (30.12.2026).
+Gegenüber unserem vorherigen gepatchten Stand schreibt Qwen4 nach 9K Eingabetoken 246 statt
+113 Token/s und liest 86K mit 2.189 statt 1.308 Token/s ein. Die neuen Kerne für Qwen4 stammen von
+[JF3Env](https://github.com/ggml-org/llama.cpp/issues/35954). Sechs Modelle, auch mit dem, was langsamer wurde.
+
 [Welche Qwen-Modelle verwenden bei 240k noch alte Funktionsnamen?](benchmarks/dual-b70-usb4-80b/api-revisions/README.md) (29.12.2026). Qwen3-Next griff bei zwei von vier langen Aufgaben auf die alte Funktion zurück. Coder-Next nutzte in allen 24 Antworten die aktuelle Schnittstelle. Fehlende Importe und Markdown sind getrennt ausgewertet.
 
 [Qwen3-Coder-Next mit 512k und einer Million Token](benchmarks/dual-b70-usb4-80b/coder-yarn/README.md) (28.12.2026). Mit YaRN und Q8 für den KV-Cache passte eine Million Token auf zwei B70. Coder-Next lieferte 16,44 Token/s und 16 von 28 richtige Angaben. Bei Qwen4 stimmten alle 28.
