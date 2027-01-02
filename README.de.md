@@ -5,6 +5,12 @@ Erfahrungen und Messwerte aus drei Monaten Betrieb von `llama.cpp` (SYCL) auf de
 Stromsparen und seit Dezember mit zwei Karten hinter einem Endpunkt. Die
 ausführliche Fassung ist englisch: [README.md](README.md).
 
+**[Muse, Qwen3.8 und Inkling auf der B70](benchmarks/b70-tuning-2027-01/README.md)** (01.01.2027).
+Mit variabler Entwurfslänge schrieb Muse 1.5 im Test 7,3 % schneller. Nach zwei Änderungen an SYCL
+brauchte Qwen3.8 27B für das Einlesen kurzer Texte 25 bis 26 % weniger Zeit. Bei Inkling 2 Mini
+blieben wir bei zwei DSpark-Vorschlägen und einer Microbatch-Größe von 1.024.
+Der Bericht enthält 98 Einzelmessungen und die zusammengefassten Ergebnisse für Inkling.
+
 **[SYCL-Kerne von JF3Env mit unserem Stand vereint](benchmarks/merged-sycl-build/README.md)** (30.12.2026).
 Gegenüber unserem vorherigen gepatchten Stand schreibt Qwen4 nach 9K Eingabetoken 246 statt
 113 Token/s und liest 86K mit 2.189 statt 1.308 Token/s ein. Die neuen Kerne für Qwen4 stammen von
