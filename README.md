@@ -8,7 +8,7 @@ cards behind one endpoint.
 There is little first-hand B70 experience online yet. This is ours, including
 what went wrong.
 
-**[Tuning Muse, Qwen3.8 and Inkling on the B70](benchmarks/b70-tuning-2027-01/README.md)** (1 January 2027). Variable-length DFlash-2 drafts improved Muse decode by 7.3%. Two SYCL changes cut short-prompt prefill time by 25–26% with Qwen3.8 27B. Inkling kept its smaller microbatch and two DSpark draft tokens. Includes 98 request timings and the Inkling screening results.
+**[Tuning Ornith, Muse, Qwen3.8 and Inkling on the B70](benchmarks/b70-tuning-2027-01/README.md)** (1–2 January 2027). Ornith 1.5 generated 210 instead of 146 tok/s on short prompts. At 86K input tokens, slower prefill offset most of the gain. Variable-length DFlash-2 drafts improved Muse decode by 7.3%. Two SYCL changes cut short-prompt prefill time by 25–26% with Qwen3.8 27B. Inkling kept its smaller microbatch and two DSpark draft tokens. Includes 126 request timings and the Inkling screening results.
 
 **[JF3Env's SYCL kernels merged with our build](benchmarks/merged-sycl-build/README.md)** (30 December 2026). Compared with our previous patched build, Qwen4 decodes at 246 instead of 113 tok/s after 9K input tokens and reads 86K at 2,189 instead of 1,308 tok/s. The new Qwen4 kernels are [JF3Env's](https://github.com/ggml-org/llama.cpp/issues/35954). Six models, including what got slower.
 

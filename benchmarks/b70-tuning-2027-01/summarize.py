@@ -65,6 +65,33 @@ def qwen():
         compare(f"Qwen {card} decode tok/s", *map(rate, groups))
 
 
+def ornith():
+    versions = ("v23", "v24")
+    expected = {(v, t, s) for v in versions for t in TASKS for s in ("42", "43")}
+    rows = read("ornith.csv", ("version", "prompt", "seed"), expected)
+    for row in rows:
+        measured = row["seed"] == "42"
+        if any(bool(row[k]) != measured for k in ("prefill_ms", "prompt_tokens")):
+            raise ValueError("Ornith prefill should only be recorded for seed 42")
+    ratios = []
+    for label, tasks in [("short", TASKS[:5]), ("long", ("long",)), ("deep", ("deep",))]:
+        groups = [[r for r in rows if r["version"] == v and r["prompt"] in tasks]
+                  for v in versions]
+        speeds = [rate(g) for g in groups]
+        compare(f"Ornith {label} decode tok/s", *speeds)
+        prefill = [0.0, 0.0]
+        if label != "short":
+            prefill = [sum(float(r["prefill_ms"] or 0) for r in g) / 1000 for g in groups]
+            compare(f"Ornith {label} prefill seconds", *prefill)
+        seconds = [p + 500 / speed for p, speed in zip(prefill, speeds)]
+        compare(f"Ornith {label} 500-token seconds", *seconds)
+        ratios.append(seconds[1] / seconds[0])
+    mean_ratio = sum(ratios) / len(ratios)
+    print(f"Ornith mean time ratio {mean_ratio:.3f}, worst {max(ratios):.3f}")
+    if mean_ratio > 0.97 or max(ratios) > 1.02:
+        raise ValueError("Ornith did not meet the timing thresholds")
+
+
 def inkling():
     expected = {("1", "2"), ("1", "3"), ("1", "4"), ("2", "2"), ("2", "1")}
     rows = read("inkling.csv", ("round", "dspark_max"), expected)
@@ -77,6 +104,7 @@ def inkling():
 
 
 if __name__ == "__main__":
+    ornith()
     muse()
     qwen()
     inkling()

@@ -1,12 +1,31 @@
-# Tuning three models on the Arc Pro B70
+# Tuning four models on the Arc Pro B70
 
-**1 January 2027 · llama.cpp SYCL · one 32 GB card per model instance**
+**1–2 January 2027 · llama.cpp SYCL · one 32 GB card per model instance**
 
+* [Ornith 1.5](#ornith-15) took 30.5% less decode time on short inputs with MTP and a new kernel. At 86K input tokens, prefill absorbed most of the gain.
 * [Muse Glimmer 1.5](#muse-glimmer-15) generated 7.3% more tokens per second with variable-length DFlash-2 drafts. A second change improved prompt processing by about 9–10%.
 * [Qwen3.8 27B](#qwen38-27b) spent about a quarter less time processing short prompts after two SYCL changes. Generation speed changed by less than 0.2%.
 * [Inkling 2 Mini](#inkling-2-mini) was faster with two DSpark draft tokens than with one. The larger microbatch we used for Muse slowed Inkling down.
 
-These measurements follow our [six-model comparison](../merged-sycl-build/README.md). Credit for the underlying SYCL work goes to [JF3Env](https://github.com/JF3Env), who [documented the changes in llama.cpp](https://github.com/ggml-org/llama.cpp/issues/35954). Our v22 build combines [JF3Env’s fork at 2b77a3f81](https://github.com/JF3Env/llama.cpp/tree/2b77a3f81) with our local patches on b13735. We use v22 for the settings comparisons and as the baseline for our v23 changes. The measurements below apply to these builds.
+These measurements follow our [six-model comparison](../merged-sycl-build/README.md). Credit for the underlying SYCL work goes to [JF3Env](https://github.com/JF3Env), who [documented the changes in llama.cpp](https://github.com/ggml-org/llama.cpp/issues/35954). Our v22 build combines [JF3Env’s fork at 2b77a3f81](https://github.com/JF3Env/llama.cpp/tree/2b77a3f81) with our local patches on b13735. We used v22 for Muse and Inkling, v22 and v23 for Qwen3.8, and v23 and v24 for Ornith. The measurements below apply to these builds.
+
+## Ornith 1.5
+
+On 2 January we compared two builds on the same B70 in the MS-02 Ultra. On short prompts Ornith generated **210.4 instead of 146.2 tokens/s**. With 85,960 input tokens the faster generation saved just enough time to offset the slower prefill for a 500-token reply.
+
+| Input | Decode v23 → v24 (tok/s) | Prefill v23 → v24 (s) | Time for 500 output tokens v23 → v24 (s) | Time saved |
+|---|---:|---:|---:|---:|
+| Five short prompts | 146.2 → 210.4 | excluded | 3.42 → 2.38 | 30.5% |
+| 9,499 tokens | 131.7 → 199.3 | 2.12 → 2.32 | 5.91 → 4.82 | 18.4% |
+| 85,960 tokens | 88.1 → 144.4 | 25.75 → 27.81 | 31.43 → 31.27 | 0.5% |
+
+**Builds.** The baseline was v23 without speculation. Our v24 build adds a floating-point kernel for Q5_K and Q6_K with two to four columns. We enabled it for Ornith with `GGML_SYCL_DMMV_NCOLS=4` and enabled MTP with `--spec-type draft-mtp --spec-draft-n-max 3`. This is a combined comparison. The environment variable belongs to our patched build. The configuration also included `--spec-draft-p-path 0.25`, which this build ignores for MTP.
+
+**Method.** Both runs used Ornith 1.5 35B-A3B Q5_K_M, 262,144 context, f16 K/V, batch 4,096, microbatch 1,024, one slot, temperature 0.6, top-p 0.95 and top-k 20. Each of seven prompts ran twice per build, up to 500 output tokens. Seed 42 disabled prompt caching. Seed 43 enabled it. Only the first prefill was recorded. The longest prompt carried the test label “76K” but Ornith processed 85,960 tokens.
+
+We pooled output tokens and decode time across both seeds in each group. The time column is a **500-token estimate** using that rate. For the two longer inputs it includes one uncached prefill. For short prompts it counts decode alone. The mean of the three v24/v23 time ratios was 0.835, meeting both preset limits (mean ≤ 0.97, each group ≤ 1.02). The 0.5% difference on the longest input comes from a single prompt.
+
+**Checks.** In a separate DXP test with four columns, switching from the previous kernel to the new one reduced mean KL divergence from 0.035252 to 0.009003 against the same quantized weights converted to FP32 on the CPU. The model retrieved 12/12 codes at each of four lengths up to 227,310 input tokens. On the MS-02, two independent instances ran simultaneously on separate B70s. Both passed text, tool-call and list-copy tests and recovered 12/12 codes at 73,594 and 73,487 input tokens respectively. Each used 30.35 GiB of VRAM. This two-card check was separate from the single-card speed test.
 
 ## Muse Glimmer 1.5
 
@@ -83,6 +102,7 @@ Round 1 changed both microbatch and draft length in the candidate configurations
 
 Run `python3 summarize.py` from this folder. The [script](summarize.py) checks for missing or duplicate rows, pools tokens over elapsed time for rates, and takes the median of each Qwen prompt's three prefill times.
 
+* [ornith.csv](ornith.csv) contains 28 request timings. Blank prefill fields mark the cached repeats where the logger omitted prefill measurements.
 * [muse.csv](muse.csv) contains 50 request timings. Blank fields were not collected in that test.
 * [qwen38.csv](qwen38.csv) contains 48 request timings. We compared the generated text locally and excluded it from the export.
 * [inkling.csv](inkling.csv) contains the five rounded group summaries from the two screening rounds. Per-request timings are unavailable in this export.
